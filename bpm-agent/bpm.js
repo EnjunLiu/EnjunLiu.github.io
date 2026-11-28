@@ -28,10 +28,21 @@ function details(title,data,parent,kind='') {
   box.append(node('summary',title),node('pre',typeof data==='string'?data:JSON.stringify(data,null,2)));
   if(parent) parent.append(box);else push(box);
 }
+function showRevision(value) {
+  const trial=value.type==='revision';
+  const waiting=value.status==='awaiting_comparable_execution';
+  const step=waiting?'反解候选等待试执行':trial?'反解试执行':'正向模型修正';
+  const decision=waiting?'':value.status==='accepted'?'通过':'未通过';
+  const error=trial?'跟踪误差':'正向回放误差';
+  const change=[value.before,value.after].map(n=>Number(n.toPrecision(4))).join(' → ');
+  details(step+decision+' · '+value.model+(waiting?'':' · '+change),
+    error+'　'+change+(value.replay_samples==null?'':'\n回放样本　'+value.replay_samples)+(value.index==null?'':'\n执行记录　'+value.index));
+}
 function eventView(e) {
   if(e.type==='call'){details('工具 · '+e.name,e.arguments,null,'tool');status('正在调用 '+e.name);return;}
   if(e.type==='result'){
     if(e.value?.error)message(e.name,e.value.error,'warning');
+    else if(e.name==='revise')showRevision(e.value);
     return;
   }
   if(e.type==='plan'){
@@ -42,7 +53,7 @@ function eventView(e) {
     details('执行 '+Number(e.time).toFixed(1)+' s · '+(labels[e.target.port]??e.target.port),
       {目标:e.target,指令:e.command,观测:e.observations,逐节点误差:e.nodes});
     $('#cycles').textContent=String(Number($('#cycles').textContent)+1);
-  }else if(e.type==='revision'){details('模型修正 · '+e.model,e);}
+  }else if(e.type==='revision'){showRevision(e);}
   else if(e.type==='replan'){details('重新规划',e.reason);}
   else if(e.type==='reply') {
     const r=e.result,box=node('div','');box.className='result '+(r.status==='blocked'?'blocked':'');
