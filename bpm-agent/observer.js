@@ -8,7 +8,8 @@ export function attachObserver({boat, readout, canvas, draw, resize}) {
   const camera = new PerspectiveCamera(44, 1, .005, 820);
   const pan = new Vector3();
   const focus = new Vector3();
-  let yaw = .75, pitch = .36, distance = 3.4;
+  const home = {yaw: .92, pitch: .46, distance: 1.15};
+  let {yaw, pitch, distance} = home;
   let time = 0, frame = 0;
 
   function redraw() {
@@ -76,9 +77,7 @@ export function attachObserver({boat, readout, canvas, draw, resize}) {
   };
   document.querySelector('#home-view').onclick = () => {
     pan.set(0, 0, 0);
-    yaw = .75;
-    pitch = .36;
-    distance = 3.4;
+    ({yaw, pitch, distance} = home);
     redraw();
   };
   new ResizeObserver(redraw).observe(output);
