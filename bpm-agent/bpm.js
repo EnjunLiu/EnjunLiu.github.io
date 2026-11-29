@@ -62,7 +62,7 @@ function eventView(e) {
     if(r.complete_when)box.append(node('p',display(r.complete_when.port,r.observations[r.complete_when.port])));
     if(r.status==='observed')for(const [p,v] of Object.entries(r.observations))box.append(node('p',display(p,v)));
     if(r.status==='computed')for(const [p,v] of Object.entries(r.calculations))box.append(node('p',display(p,v.value)));
-    if(r.metrics)$('#usage').textContent=(mode==='demo'?'原记录 ':'')+r.metrics.api_calls+' 次 API · '+(r.metrics.wall_ms/1000).toFixed(1)+' s';
+    if(r.metrics)$('#usage').textContent=(mode==='demo'?'原记录 ':'')+r.metrics.api_calls+' 次 API · 输入 '+r.metrics.input_tokens+' / 输出 '+r.metrics.output_tokens+' token · '+(r.metrics.wall_ms/1000).toFixed(1)+' s';
     details('查看判据和执行依据',r,box);push(box);
   }
 }
