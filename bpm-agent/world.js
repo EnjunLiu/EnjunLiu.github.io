@@ -374,8 +374,8 @@ export async function createWorld(scene,renderer,layout=buildScenario()) {
     return {targets:[workPatch(station,layout)], resize(){}, setView(){}, setWake(){}, captureWater(){}, update(){}};
   }
   const [cx,cy]=layout.center, turbineCenters=[[cx,-cy]];
-  const [data,coating]=await Promise.all([loadTurbineData(),loadSurfaceMaterials()]);
-  const marine=await createMarineEnvironment(scene,renderer,turbineCenters);
+  const [data,coating,marine]=await Promise.all([
+    loadTurbineData(),loadSurfaceMaterials(),createMarineEnvironment(scene,renderer,turbineCenters)]);
   const waterLevel={value:0,time:{value:0}},structure=turbine(scene,waterLevel,data,coating);
   structure.station.position.set(cx,0,-cy);
   const panelMount=new T.Group(); structure.station.add(panelMount);

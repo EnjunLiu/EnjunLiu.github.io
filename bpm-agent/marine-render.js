@@ -17,11 +17,16 @@ async function loadSky() {
     return response.json();
   });
   const {width,height,radianceScale,environmentSunCeiling} = lighting;
-  const response = await fetch(embedded ? 'data:application/octet-stream;base64,' + embedded : skyFile);
+  const response = await fetch(embedded ? 'data:application/octet-stream;base64,' + embedded : lighting.bytePlanes ?? skyFile);
   if (!response.ok || !response.body) throw new Error('无法读取实拍天空贴图。');
   const buffer = await new Response(response.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer();
   if (buffer.byteLength !== width * height * 8) throw new Error('实拍天空贴图数据不完整。');
-  const raw = new Uint16Array(buffer), indirect = new Uint16Array(raw.length);
+  const raw = new Uint16Array(!embedded && lighting.bytePlanes ? buffer.byteLength/2 : buffer);
+  if (!embedded && lighting.bytePlanes) {
+    const planes=new Uint8Array(buffer),bytes=new Uint8Array(raw.buffer),pixels=width*height;
+    for(let b=0;b<8;b++)for(let i=0;i<pixels;i++)bytes[8*i+b]=planes[b*pixels+i];
+  }
+  const indirect = new Uint16Array(raw.length);
   const {fromHalfFloat,toHalfFloat} = T.DataUtils;
   for (let y=0;y<height;y++) {
     const below = y < height/2;

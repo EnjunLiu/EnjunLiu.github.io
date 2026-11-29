@@ -1,5 +1,4 @@
 export async function browserSession({runtime, plant, onEvent}) {
-  const {default:createAgent} = await import('./runtime/agent.mjs');
   const worker = new Worker(new URL('./runtime/models.mjs',import.meta.url),{type:'module'});
   function workerCall(op,input) {
     return new Promise((resolve,reject)=>{
@@ -8,9 +7,8 @@ export async function browserSession({runtime, plant, onEvent}) {
       worker.postMessage({op,input});
     });
   }
-  await workerCall('headers',runtime.headers);
   let key;
-  const module = await createAgent({
+  const options = {
     onEvent,
     releaseModel:path=>worker.postMessage({op:'release',input:path}),
     async bridge(op,input) {
@@ -27,7 +25,9 @@ export async function browserSession({runtime, plant, onEvent}) {
       if (!response.ok) throw new Error('DeepSeek HTTP '+response.status+'：'+data.error.message);
       return data;
     },
-  });
+  };
+  const agent = import('./runtime/agent.mjs').then(({default:createAgent})=>createAgent(options));
+  const [module] = await Promise.all([agent,workerCall('headers',runtime.headers)]);
   return async (instruction,sample,apiKey)=>{
     key = apiKey;
     try {

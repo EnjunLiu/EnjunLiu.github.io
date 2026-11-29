@@ -1,4 +1,4 @@
-export async function environment(sceneCamera) {
+export async function environment(sceneCamera, onClearance) {
   const [T, {createPlant}, {armGeometry, bowOptics, jointLimits, tools}, drive, scenario,
          {createPileCamera}, {panelRegion, pileSilhouette, silhouetteRows}, {redCenter}, {controlTicks, createTaskPlant}] = await Promise.all([
     import('./vendor/three/build/three.module.min.js'), import('./plant.js'), import('./vessel.js'),
@@ -110,8 +110,10 @@ export async function environment(sceneCamera) {
       const s = plant.readSensors();
       rateTrace.push({dt: drive.stepSeconds, attitude: s.attitude, sway_mps: s.bodyVelocityMps[1], value: [s.bodyVelocityMps[0], s.yawRate]});
       taskPlant.advance();
-      minimumClearance = Math.min(minimumClearance, clearance());
-      if (scene.pool) minimumWallClearance = Math.min(minimumWallClearance, wallClearance());
+      const hull = clearance(), wall = scene.pool ? wallClearance() : Infinity;
+      minimumClearance = Math.min(minimumClearance, hull);
+      if (scene.pool) minimumWallClearance = Math.min(minimumWallClearance, wall);
+      onClearance?.(Math.min(hull, wall));
     }
     return {applied, rateTrace};
   }

@@ -5,8 +5,13 @@ const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname) && !lo
 const url=new URL(location.href);
 let mode=url.searchParams.get('mode') ?? (local?'live':'demo');
 let seed=Number(url.searchParams.get('seed') ?? 4100);
-let socket,plant,sample,lastTruth,records,catalog,runtime,runBrowser,busy=false,ready=false;
+let socket,plant,sample,lastTruth,records,catalog,runtime,runBrowser,taskClearance,busy=false,ready=false;
 const keyName='bpm.deepseek.key';
+async function unpack(value) {
+  if(typeof value!=='string')return value;
+  const bytes=Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+}
 const historyPoints=[];
 const status=s=>{$('#status').textContent=s;};
 const labels={'joints.encoder_deg':'关节编码器 / °','tip.body_m':'船体坐标末端 / m','tip.world_m':'世界坐标末端 / m',
@@ -56,13 +61,14 @@ function eventView(e) {
   }else if(e.type==='revision'){showRevision(e);}
   else if(e.type==='replan'){details('重新规划',e.reason);}
   else if(e.type==='reply') {
-    const r=e.result,box=node('div','');box.className='result '+(r.status==='blocked'?'blocked':'');
-    box.append(node('strong',({completed:'任务已完成',observed:'当前观测',computed:'模型计算结果',blocked:'任务受阻'})[r.status] ?? r.status));
+    const r=e.result,box=node('div','');box.className='result '+(r.status==='blocked'||taskClearance<0?'blocked':'');
+    box.append(node('strong',({completed:taskClearance<0?'Agent 报告完成':'任务已完成',answered:'任务答复',observed:'当前观测',computed:'模型计算结果',blocked:'任务受阻'})[r.status] ?? r.status));
     if(r.reason)box.append(node('p',r.reason));
     if(r.complete_when)box.append(node('p',display(r.complete_when.port,r.observations[r.complete_when.port])));
     if(r.status==='observed')for(const [p,v] of Object.entries(r.observations))box.append(node('p',display(p,v)));
     if(r.status==='computed')for(const [p,v] of Object.entries(r.calculations))box.append(node('p',display(p,v.value)));
     if(r.metrics)$('#usage').textContent=(mode==='demo'?'原记录 ':'')+r.metrics.api_calls+' 次 API · 输入 '+r.metrics.input_tokens+' / 输出 '+r.metrics.output_tokens+' token · '+(r.metrics.wall_ms/1000).toFixed(1)+' s';
+    box.append(node('p','独立仿真观测 · 本次船体最小净空 '+(1000*taskClearance).toFixed(1)+' mm'+(taskClearance<0?' · 发生接触':'')));
     details('查看判据和执行依据',r,box);push(box);
   }
 }
@@ -136,16 +142,17 @@ async function update(s) {
 }
 async function scene(scenario) {
   let camera;
+  const onClearance=gap=>{taskClearance=Math.min(taskClearance,gap);};
   if(!mapView && document.createElement('canvas').getContext('webgl2')) {
     const [{sceneCamera},{attachObserver}]=await Promise.all([import('./world.js'),import('./observer.js')]);
     camera=(layout,boat,w,h)=>sceneCamera(layout,boat,w,h,attachObserver);
   } else mapView=true;
-  plant=await environment(camera);
+  plant=await environment(camera,onClearance);
   let s;
   try {s=await plant({op:'reset',scenario,...(!camera && mode==='live'?{bowSensor:'rgb'}:{})});}
   catch(e){
     if(!camera)throw e;
-    mapView=true;plant=await environment();s=await plant({op:'reset',scenario,bowSensor:'rgb'});
+    mapView=true;plant=await environment(undefined,onClearance);s=await plant({op:'reset',scenario,bowSensor:'rgb'});
     message('视图','三维渲染未就绪，已显示同一仿真的俯视轨迹。');
   }
   $('#view-label').textContent=mapView?'俯视轨迹':'三维视场';
@@ -185,15 +192,19 @@ async function replay(events,pace) {
     eventView(e);
   }
 }
+function beginTask() {
+  taskClearance=Math.min(lastTruth.hullClearanceM,lastTruth.wallClearanceM??Infinity);
+  busy=true;enable();
+}
 $('#composer').onsubmit=async e=>{
   e.preventDefault();const instruction=$('#instruction').value.trim();if(!instruction || $('#send').disabled)return;
-  busy=true;enable();status('正在规划');message('你',instruction,'user');$('#instruction').value='';
+  beginTask();status('正在规划');message('你',instruction,'user');$('#instruction').value='';
   if(local){socket.send(JSON.stringify({instruction,model:$('#model').value,effort:$('#effort').value}));return;}
   try {
     if(!runBrowser){
       status('正在加载浏览器 Agent');
       const {browserSession}=await import('./remote.js');
-      runBrowser=await browserSession({runtime,plant:agentPlant,onEvent:eventView});
+      runBrowser=await browserSession({runtime:await unpack(runtime),plant:agentPlant,onEvent:eventView});
     }
     await runBrowser(instruction,sample,sessionStorage.getItem(keyName));status('就绪');
   }catch(err){message('在线任务',err.message,'warning');status('任务受阻');}
@@ -202,15 +213,15 @@ $('#composer').onsubmit=async e=>{
 $('#instruction').onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter')$('#composer').requestSubmit();};
 $('#record').onchange=()=>{url.searchParams.set('mode','demo');url.searchParams.set('record',$('#record').value);location.href=url;};
 $('#play').onclick=async()=>{
-  busy=true;enable();const recording=records[Number($('#record').value)];
+  beginTask();const recording=records[Number($('#record').value)];
   message('已记录指令',recording.instruction,'user');status('回放中');
-  try{await replay(recording.events,85);status('回放结束');$('#play').textContent='重新播放';$('#play').onclick=()=>location.reload();}
+  try{await replay(await unpack(recording.events),85);status('回放结束');$('#play').textContent='重新播放';$('#play').onclick=()=>location.reload();}
   catch(e){message('回放',e.message,'warning');status('回放受阻');}
   finally{busy=false;enable();}
 };
 try {
   const embedded=$('#record-data');
-  const data=embedded?JSON.parse(embedded.textContent):await fetch('./demo-records.json').then(r=>r.json());
+  const data=embedded?JSON.parse(embedded.textContent):mode==='demo'?await fetch('./demo-records.json').then(r=>r.json()):{};
   records=data.records;catalog=data.catalog;runtime=data.runtime;
   $('#site-home').hidden=local;
   if(!local)$('#settings').textContent='DeepSeek 密钥';
