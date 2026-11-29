@@ -1,12 +1,12 @@
 import {environment} from './agent-environment.mjs';
-import {runRemote} from './remote.js';
 
 const $=selector=>document.querySelector(selector);
 const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname) && !location.pathname.startsWith('/bpm-agent/');
 const url=new URL(location.href);
 let mode=url.searchParams.get('mode') ?? (local?'live':'demo');
 let seed=Number(url.searchParams.get('seed') ?? 4100);
-let socket,plant,sample,lastTruth,records,catalog,previous,token='',busy=false,ready=false;
+let socket,plant,sample,lastTruth,records,catalog,runtime,runBrowser,busy=false,ready=false;
+const keyName='bpm.deepseek.key';
 const historyPoints=[];
 const status=s=>{$('#status').textContent=s;};
 const labels={'joints.encoder_deg':'关节编码器 / °','tip.body_m':'船体坐标末端 / m','tip.world_m':'世界坐标末端 / m',
@@ -67,7 +67,7 @@ function eventView(e) {
   }
 }
 function enable() {
-  $('#send').disabled=busy || !ready || (!local && !token);
+  $('#send').disabled=busy || !ready || (!local && !sessionStorage.getItem(keyName));
   $('#play').disabled=busy || !ready;
   $('#record').disabled=busy;
 }
@@ -81,11 +81,16 @@ $('#settings').onclick=()=>$('#connection').showModal();
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 $('#connect').onclick=()=>{
   if(!local) {
-    token=$('#access').value.trim() || token;
-    if(!token){$('#access').reportValidity();return;}
+    const key=$('#access').value.trim();
+    if(key)sessionStorage.setItem(keyName,key);
+    if(!sessionStorage.getItem(keyName)){$('#access').reportValidity();return;}
     $('#access').value='';
   }
   $('#connection').close();enable();if(ready)status('就绪');
+};
+$('#forget-key').onclick=()=>{
+  sessionStorage.removeItem(keyName);$('#access').value='';
+  $('#connection').close();enable();status('请填写 DeepSeek 密钥');
 };
 $('#catalog-open').onclick=async()=>{
   const box=$('#entries');box.replaceChildren();
@@ -147,27 +152,26 @@ async function scene(scenario) {
   if(mapView){$('#home-view').onclick=drawMap;$('#bow').textContent='三维视图中可查看船艏画面。';redraw??=new ResizeObserver(drawMap);redraw.observe($('#scene'));}
   $('#seed').textContent='Seed '+scenario.seed;await update(s);
 }
+async function agentPlant(request) {
+  if(request.op!=='image'){
+    const value=await plant(request);await update(value);return value;
+  }
+  const bow=$('#bow canvas');
+  if(bow)return bow.toDataURL('image/png');
+  const frame=await plant(request),canvas=document.createElement('canvas');
+  canvas.width=frame.width;canvas.height=frame.height;
+  const pixels=Uint8ClampedArray.from(atob(frame.rgba),c=>c.charCodeAt(0));
+  canvas.getContext('2d').putImageData(new ImageData(pixels,frame.width,frame.height),0,0);
+  return canvas.toDataURL('image/png');
+}
 function openLocal() {
   socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/session');
   socket.onopen=()=>socket.send(JSON.stringify({sample}));
   socket.onmessage=async({data})=>{
     const e=JSON.parse(data);
     if(e.type==='plant'){
-      try{
-        let value;
-        if(e.request.op==='image'){
-          const bow=$('#bow canvas');
-          if(bow)value=bow.toDataURL('image/png');
-          else {
-            const frame=await plant({op:'image'}), canvas=document.createElement('canvas');
-            canvas.width=frame.width;canvas.height=frame.height;
-            const pixels=Uint8ClampedArray.from(atob(frame.rgba),c=>c.charCodeAt(0));
-            canvas.getContext('2d').putImageData(new ImageData(pixels,frame.width,frame.height),0,0);
-            value=canvas.toDataURL('image/png');
-          }
-        }else {value=await plant(e.request);await update(value);}
-        socket.send(JSON.stringify({value}));
-      }catch(err){socket.send(JSON.stringify({error:err.message}));}
+      try{socket.send(JSON.stringify({value:await agentPlant(e.request)}));}
+      catch(err){socket.send(JSON.stringify({error:err.message}));}
     }else if(e.type==='ready'){ready=true;status('就绪');enable();}
     else if(e.type==='error'){message('任务服务',e.message,'warning');busy=false;enable();}
     else{eventView(e);if(e.type==='reply'){busy=false;status('就绪');enable();}}
@@ -188,10 +192,12 @@ $('#composer').onsubmit=async e=>{
   busy=true;enable();status('正在规划');message('你',instruction,'user');$('#instruction').value='';
   if(local){socket.send(JSON.stringify({instruction,model:$('#model').value,effort:$('#effort').value}));return;}
   try {
-    const job=await runRemote({token,instruction,seed,previous,onStatus:status});
-    if(job.error)throw new Error(job.error);
-    previous=job.id;
-    await replay(job.events,0);status('就绪');
+    if(!runBrowser){
+      status('正在加载浏览器 Agent');
+      const {browserSession}=await import('./remote.js');
+      runBrowser=await browserSession({runtime,plant:agentPlant,onEvent:eventView});
+    }
+    await runBrowser(instruction,sample,sessionStorage.getItem(keyName));status('就绪');
   }catch(err){message('在线任务',err.message,'warning');status('任务受阻');}
   finally{busy=false;enable();}
 };
@@ -207,7 +213,7 @@ $('#play').onclick=async()=>{
 try {
   const embedded=$('#record-data');
   const data=embedded?JSON.parse(embedded.textContent):await fetch('./demo-records.json').then(r=>r.json());
-  records=data.records;catalog=data.catalog;
+  records=data.records;catalog=data.catalog;runtime=data.runtime;
   $('#site-home').hidden=local;
   $('#local-settings').hidden=!local;$('#remote-settings').hidden=local;
   const demo=mode==='demo';
@@ -222,8 +228,6 @@ try {
   }else{
     await scene({mode:'legacy',seed,measureTip:true});
     if(local)openLocal();
-    else if(document.documentElement.dataset.live==='false'){
-      status('在线后台等待配置');message('任务台','仓库后台尚未配置 DeepSeek 凭据。可以切换到「实验回放」查看完整执行记录。');enable();
-    }else {ready=true;status('请设置 GitHub 连接');enable();}
+    else {ready=true;status(sessionStorage.getItem(keyName)?'就绪':'请填写 DeepSeek 密钥');enable();}
   }
 }catch(e){message('任务台',e.message,'warning');status('加载失败');}

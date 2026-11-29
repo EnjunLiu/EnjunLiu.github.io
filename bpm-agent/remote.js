@@ -1,29 +1,37 @@
-const repository='EnjunLiu/personal-website';
-const api='https://api.github.com/repos/'+repository;
-const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-
-export async function runRemote({token,instruction,seed,previous,onStatus}) {
-  const request=async(path,init={})=>fetch(api+path,{...init,cache:'no-store',headers:{
-    Accept:'application/vnd.github+json',Authorization:'Bearer '+token,'X-GitHub-Api-Version':'2022-11-28',
-    ...(init.body?{'Content-Type':'application/json'}:{}),...init.headers}});
-  const id=crypto.randomUUID();
-  const inputs={mode:'live',task_id:id,instruction,seed:String(seed),previous:previous || ''};
-  const sent=await request('/actions/workflows/bpm-live.yml/dispatches',{method:'POST',body:JSON.stringify({ref:'main',inputs})});
-  if(!sent.ok)throw new Error('GitHub 未接受任务（HTTP '+sent.status+'）。请检查仓库和令牌权限。');
-  onStatus('任务已提交，等待后台');
-  const deadline=Date.now()+15*60*1000;
-  while(Date.now()<deadline) {
-    const result=await request('/contents/runs/'+id+'.json?ref=codex%2Fbpm-results',{headers:{Accept:'application/vnd.github.raw+json'}});
-    if(result.ok) {
-      return {...await result.json(),id};
-    }
-    if(result.status!==404)throw new Error('读取任务结果失败（HTTP '+result.status+'）。');
-    const runs=await request('/actions/workflows/bpm-live.yml/runs?event=workflow_dispatch&per_page=20');
-    if(!runs.ok)throw new Error('读取后台状态失败（HTTP '+runs.status+'）。');
-    const job=(await runs.json()).workflow_runs.find(x=>x.display_title==='BPM '+id);
-    if(job?.status==='completed' && job.conclusion!=='success')throw new Error('云端任务结束：'+job.conclusion+'。详情：'+job.html_url);
-    if(job?.status==='in_progress')onStatus('后台正在执行任务');
-    await delay(5000);
+export async function browserSession({runtime, plant, onEvent}) {
+  const {default:createAgent} = await import('./runtime/agent.mjs');
+  const worker = new Worker(new URL('./runtime/models.mjs',import.meta.url),{type:'module'});
+  function workerCall(op,input) {
+    return new Promise((resolve,reject)=>{
+      worker.onmessage = ({data})=>data.error ? reject(new Error(data.error)) : resolve(data.value);
+      worker.onerror = event=>reject(new Error(event.message));
+      worker.postMessage({op,input});
+    });
   }
-  throw new Error('等待后台结果超时。任务编号 '+id);
+  await workerCall('headers',runtime.headers);
+  let key;
+  const module = await createAgent({
+    onEvent,
+    releaseModel:path=>worker.postMessage({op:'release',input:path}),
+    async bridge(op,input) {
+      if (op === 'sources') return runtime.models;
+      if (op === 'plant') return plant(input);
+      if (op !== 'response') return workerCall(op,input);
+      const response = await fetch('https://api.deepseek.com/responses',{
+        method:'POST',credentials:'omit',redirect:'error',
+        headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(input),
+      });
+      if (response.status === 401) throw new Error('DeepSeek 密钥无效，请在连接设置中更换。');
+      if (response.status === 402) throw new Error('此密钥所属的 DeepSeek 账户余额不足。');
+      const data = await response.json();
+      if (!response.ok) throw new Error('DeepSeek HTTP '+response.status+'：'+data.error.message);
+      return data;
+    },
+  });
+  return async (instruction,sample,apiKey)=>{
+    key = apiKey;
+    try {
+      await module.ccall('browser_turn',null,['string','string'],[instruction,JSON.stringify(sample)],{async:true});
+    } finally { key = undefined; }
+  };
 }
