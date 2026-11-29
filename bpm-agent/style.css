@@ -527,17 +527,6 @@ dialog small {
   }
 }
 
-#attestation {
-  display:flex;
-  align-items:flex-start;
-  gap:8px;
-}
-
-#attestation input {
-  width:auto;
-  margin-top:4px;
-}
-
 .operation.tool summary {
   color:#984737;
 }

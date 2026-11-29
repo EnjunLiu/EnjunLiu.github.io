@@ -1,12 +1,12 @@
 import {environment} from './agent-environment.mjs';
-import {eligibility,runRemote} from './remote.js';
+import {runRemote} from './remote.js';
 
 const $=selector=>document.querySelector(selector);
 const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname) && !location.pathname.startsWith('/bpm-agent/');
 const url=new URL(location.href);
 let mode=url.searchParams.get('mode') ?? (local?'live':'demo');
 let seed=Number(url.searchParams.get('seed') ?? 4100);
-let socket,plant,sample,lastTruth,records,catalog,previous,token='',confirmedRegion='',busy=false,ready=false;
+let socket,plant,sample,lastTruth,records,catalog,previous,token='',busy=false,ready=false;
 const historyPoints=[];
 const status=s=>{$('#status').textContent=s;};
 const labels={'joints.encoder_deg':'关节编码器 / °','tip.body_m':'船体坐标末端 / m','tip.world_m':'世界坐标末端 / m',
@@ -77,31 +77,13 @@ function changeMode(next) {
 $('#live').onclick=()=>{if(mode!=='live')changeMode('live');};
 $('#demo').onclick=()=>{if(mode!=='demo')changeMode('demo');};
 $('#reset').onclick=()=>location.reload();
-$('#settings').onclick=async()=>{
-  $('#connection').showModal();
-  if(!local){
-    $('#confirm-region').checked=false;$('#confirm-region').disabled=true;confirmedRegion='';
-    try{
-      const code=await eligibility();
-      $('#region').textContent='当前网络出口显示为 '+new Intl.DisplayNames(['zh-CN'],{type:'region'}).of(code)+'。仅在实际所在地相符时确认。';
-      $('#confirm-region').dataset.country=code;$('#confirm-region').disabled=false;
-    }catch(e){$('#region').textContent=e.message;}
-  }
-};
+$('#settings').onclick=()=>$('#connection').showModal();
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
-$('#connect').onclick=async()=>{
+$('#connect').onclick=()=>{
   if(!local) {
-    try{
-      const region=await eligibility();
-      if(!$('#confirm-region').checked || $('#confirm-region').dataset.country!==region){
-        $('#region').textContent='在线测试需要确认实际所在地与已核实的网络地区相符。';return;
-      }
-      confirmedRegion=region;
-      token=$('#access').value.trim() || token;
-      $('#access').value='';
-      $('#region').textContent='已核实当前网络地区 '+region+'。';
-      if(!token){$('#region').textContent+=' 请填入 GitHub 令牌。';return;}
-    }catch(e){$('#region').textContent=e.message;return;}
+    token=$('#access').value.trim() || token;
+    if(!token){$('#access').reportValidity();return;}
+    $('#access').value='';
   }
   $('#connection').close();enable();if(ready)status('就绪');
 };
@@ -206,9 +188,7 @@ $('#composer').onsubmit=async e=>{
   busy=true;enable();status('正在规划');message('你',instruction,'user');$('#instruction').value='';
   if(local){socket.send(JSON.stringify({instruction,model:$('#model').value,effort:$('#effort').value}));return;}
   try {
-    const region=await eligibility();
-    if(region!==confirmedRegion)throw new Error('网络地区已改变，请重新核实实际所在地。');
-    const job=await runRemote({token,instruction,seed,previous,region,onStatus:status});
+    const job=await runRemote({token,instruction,seed,previous,onStatus:status});
     if(job.error)throw new Error(job.error);
     previous=job.id;
     await replay(job.events,0);status('就绪');
@@ -243,7 +223,7 @@ try {
     await scene({mode:'legacy',seed,measureTip:true});
     if(local)openLocal();
     else if(document.documentElement.dataset.live==='false'){
-      status('在线后台等待配置');message('任务台','仓库后台尚未配置 OpenAI 凭据。可以切换到「实验回放」查看完整执行记录。');enable();
+      status('在线后台等待配置');message('任务台','仓库后台尚未配置 DeepSeek 凭据。可以切换到「实验回放」查看完整执行记录。');enable();
     }else {ready=true;status('请设置 GitHub 连接');enable();}
   }
 }catch(e){message('任务台',e.message,'warning');status('加载失败');}
