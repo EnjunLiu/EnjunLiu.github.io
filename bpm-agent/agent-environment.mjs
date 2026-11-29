@@ -75,12 +75,16 @@ export async function environment(sceneCamera) {
   }
 
   function observe() {
-    if (!renderPileFrame) updateBowCamera();
+    let image = null;
+    if (rgb || scene.mode === 'survey') image = frame();
+    else {
+      updateBowCamera();
+      renderPileFrame?.preview?.(camera, plant.timeS);
+    }
     const forearm = geometry?.forearmLinkM ?? armGeometry.forearm;
     const toolLength = tools[plant.boat.arm.tool].length;
     const sensors = plant.readSensors();
     if (measureTip && !visualTask) sensors.tipPositionM = plant.getGroundTruth().tipPositionM;
-    const image = renderPileFrame ? frame() : null;
     const inRange = !visualTask && (scene.mode === 'legacy' || camera.position.distanceTo(marker) <= scenario.visualRange);
     return {
       dt: controlTicks * drive.stepSeconds, timeS: plant.timeS,
@@ -104,7 +108,7 @@ export async function environment(sceneCamera) {
     const rateTrace = [];
     while (taskPlant.pending) {
       const s = plant.readSensors();
-      rateTrace.push({dt: drive.stepSeconds, attitude: s.attitude, value: [s.bodyVelocityMps[0], s.yawRate]});
+      rateTrace.push({dt: drive.stepSeconds, attitude: s.attitude, sway_mps: s.bodyVelocityMps[1], value: [s.bodyVelocityMps[0], s.yawRate]});
       taskPlant.advance();
       minimumClearance = Math.min(minimumClearance, clearance());
       if (scene.pool) minimumWallClearance = Math.min(minimumWallClearance, wallClearance());

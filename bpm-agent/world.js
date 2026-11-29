@@ -422,10 +422,27 @@ export async function sceneCamera(layout, boat, width, height, attachView) {
       world.resize(w, h, width, height);
     },
   });
-  return (camera, time) => {
+  let timer, latestTime, nextPreview = 0;
+  function present(camera, time) {
+    const start = performance.now();
     draw(camera, time, true, width, height);
     context.drawImage(canvas, 0, canvas.height - height, width, height, 0, 0, width, height);
     updateView?.(time);
+    const end = performance.now();
+    nextPreview = end + Math.max(33, 3 * (end - start));
+  }
+  function capture(camera, time) {
+    clearTimeout(timer);
+    timer = undefined;
+    present(camera, time);
     return context.getImageData(0, 0, width, height);
+  }
+  capture.preview = (camera, time) => {
+    latestTime = time;
+    if (timer === undefined) timer = setTimeout(() => {
+      timer = undefined;
+      present(camera, latestTime);
+    }, Math.max(0, nextPreview - performance.now()));
   };
+  return capture;
 }

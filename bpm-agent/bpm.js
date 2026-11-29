@@ -10,7 +10,7 @@ const keyName='bpm.deepseek.key';
 const historyPoints=[];
 const status=s=>{$('#status').textContent=s;};
 const labels={'joints.encoder_deg':'关节编码器 / °','tip.body_m':'船体坐标末端 / m','tip.world_m':'世界坐标末端 / m',
-  'hull.surge_yaw_rate':'纵向速度、偏航角速度','vessel.world_xy_m':'船位 / m','feature.pixel':'图像坐标 / px',
+  'hull.surge_yaw_rate':'纵向速度、偏航角速度','vessel.world_xy_m':'船位 / m','vessel.bow_world_xy':'船艏朝向 / 世界 XY','feature.pixel':'图像坐标 / px',
   'joints.command_deg':'关节指令 / °','propellers.rpm':'推进器 / rpm'};
 const display=(port,v)=>(labels[port] ?? port)+'  '+(Array.isArray(v)?v.map(x=>typeof x==='number'?+x.toFixed(4):x).join(' / '):JSON.stringify(v));
 const node=(tag,text)=>Object.assign(document.createElement(tag),{textContent:text});
@@ -156,8 +156,6 @@ async function agentPlant(request) {
   if(request.op!=='image'){
     const value=await plant(request);await update(value);return value;
   }
-  const bow=$('#bow canvas');
-  if(bow)return bow.toDataURL('image/png');
   const frame=await plant(request),canvas=document.createElement('canvas');
   canvas.width=frame.width;canvas.height=frame.height;
   const pixels=Uint8ClampedArray.from(atob(frame.rgba),c=>c.charCodeAt(0));
