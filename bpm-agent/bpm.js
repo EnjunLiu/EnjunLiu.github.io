@@ -188,7 +188,7 @@ async function replay(events,pace) {
   }
 }
 $('#composer').onsubmit=async e=>{
-  e.preventDefault();const instruction=$('#instruction').value.trim();if(!instruction || busy || !ready)return;
+  e.preventDefault();const instruction=$('#instruction').value.trim();if(!instruction || $('#send').disabled)return;
   busy=true;enable();status('正在规划');message('你',instruction,'user');$('#instruction').value='';
   if(local){socket.send(JSON.stringify({instruction,model:$('#model').value,effort:$('#effort').value}));return;}
   try {
@@ -215,6 +215,7 @@ try {
   const data=embedded?JSON.parse(embedded.textContent):await fetch('./demo-records.json').then(r=>r.json());
   records=data.records;catalog=data.catalog;runtime=data.runtime;
   $('#site-home').hidden=local;
+  if(!local)$('#settings').textContent='DeepSeek 密钥';
   $('#local-settings').hidden=!local;$('#remote-settings').hidden=local;
   const demo=mode==='demo';
   $('#demo').setAttribute('aria-pressed',String(demo));$('#live').setAttribute('aria-pressed',String(!demo));

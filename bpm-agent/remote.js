@@ -21,7 +21,7 @@ export async function browserSession({runtime, plant, onEvent}) {
         method:'POST',credentials:'omit',redirect:'error',
         headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(input),
       });
-      if (response.status === 401) throw new Error('DeepSeek 密钥无效，请在连接设置中更换。');
+      if (response.status === 401) throw new Error('DeepSeek 密钥无效，请点「DeepSeek 密钥」重新填写。');
       if (response.status === 402) throw new Error('此密钥所属的 DeepSeek 账户余额不足。');
       const data = await response.json();
       if (!response.ok) throw new Error('DeepSeek HTTP '+response.status+'：'+data.error.message);
