@@ -2,6 +2,14 @@
 import {advanceAttitude, rotate} from './dynamics.js';
 import {normalPair, stream} from './scenario.js';
 
+export const sensorChannels={
+  gpsM:'external tracking XYZ, m', navigationPositionM:'navigation filter XYZ, m',
+  bodyVelocityMps:'body velocity XYZ, m/s', attitude:'IMU orientation quaternion XYZW',
+  yawRate:'gyroscope yaw, rad/s', bodyAngularVelocityRadps:'gyroscope XYZ, rad/s',
+  specificForceMps2:'accelerometer XYZ, m/s²', imuTimeS:'IMU sample time, s',
+  joints:'encoder angles, degrees', tipPositionM:'tracked tip world XYZ, m',
+};
+
 export function createSensors(seed, initial) {
   const vision = stream(seed ^ 0x53a4c1), imu = stream(seed ^ 0x791b52);
   let spare;
@@ -67,13 +75,19 @@ export function createSensors(seed, initial) {
     });
     previousPosition = state.position; previousVelocity = velocity; previousOmega = omega;
   }
-  function read(time, joints) {
+  function bodyVelocity() {
     const [x,y,z,w] = attitude;
-    return {gpsM:[...fix.position], navigationPositionM:[...nav], bodyVelocityMps:rotate([-x,-y,-z,w],...speed),
+    return rotate([-x,-y,-z,w],...speed);
+  }
+  function rateSample(dt) {
+    return {dt,attitude:[...attitude],value:[bodyVelocity()[0],gyro[2]]};
+  }
+  function read(time, joints) {
+    return {gpsM:[...fix.position], navigationPositionM:[...nav], bodyVelocityMps:bodyVelocity(),
       attitude:[...attitude], yawRate:gyro[2], bodyAngularVelocityRadps:[...gyro],
       specificForceMps2:[...accel], imuTimeS:sample/400, joints:joints.map(v=>Math.round(v*4096/360)*360/4096),
-      externalTracking:{frame:fix.frame, captureTimeS:fix.time, arrivalTimeS:fix.arrival, ageS:time-fix.time,
+      externalTracking:{field:'gpsM',frame:fix.frame, captureTimeS:fix.time, arrivalTimeS:fix.arrival, ageS:time-fix.time,
                         status:time < lostUntil ? 'held' : 'measured'}};
   }
-  return {advance,read};
+  return {advance,read,rateSample};
 }

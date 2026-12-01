@@ -2,14 +2,15 @@
 export function redCenter({data, width, height}) {
   const size = width * height;
   const red = new Uint8Array(size);
+  let count=0;
   for (let i = 0; i < size; i++) {
     const k = 4 * i, r = data[k], g = data[k + 1], b = data[k + 2];
-    red[i] = r >= 145 && g < 100 && b < 108 && r - g > 85 && r - b > 80;
+    if (r >= 145 && g < 100 && b < 108 && r - g > 85 && r - b > 80) {red[i]=1;++count;}
   }
-  const stack = new Int32Array(size);
+  if (count<8) return null;
+  const stack = new Int32Array(count);
   let best = 7, center = null;
-  for (let seed = 0; seed < size; seed++) {
-    if (!red[seed]) continue;
+  for (let seed=red.indexOf(1);seed>=0;seed=red.indexOf(1,seed+1)) {
     let top = 0, n = 0, sx = 0, sy = 0, xmin = width, ymin = height, xmax = 0, ymax = 0;
     function push(i) {
       if (red[i]) { red[i] = 0; stack[top++] = i; }

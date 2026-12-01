@@ -1,4 +1,4 @@
-import * as T from './vendor/three/build/three.module.min.js';
+import * as T from './vendor/three/build/three.core.min.js';
 import {advanceVessel, maxRpm, propellerThrust, stepSeconds, vesselState} from './dynamics.js';
 import {applyJoints, createASV, equip, jointLimits} from './vessel.js';
 import {createSensors} from './sensors.js';
@@ -117,5 +117,5 @@ export function createPlant(target, obstacles, approach = false, plantThrustScal
   }
 
   syncVessel(0);
-  return {boat, step, setActuators, readSensors, getGroundTruth, get timeS() { return timeS; }};
+  return {boat, step, setActuators, readSensors, rateSample:sensors.rateSample, getGroundTruth, get timeS() { return timeS; }};
 }

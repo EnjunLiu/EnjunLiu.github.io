@@ -1,4 +1,4 @@
-import * as T from './vendor/three/build/three.module.min.js';
+import * as T from './vendor/three/build/three.core.min.js';
 import {pileRadius, pileTopM} from './scenario.js';
 
 // The Node runner has no WebGL context. Rasterize an RGB view of the painted
@@ -28,11 +28,14 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
       if (!mesh.isMesh) return;
       const positions = mesh.geometry.getAttribute('position');
       const color = mesh.material.color.getHex(T.SRGBColorSpace);
-      draw.push({mesh, positions, cameraPoints:Array.from({length:positions.count}, () => new T.Vector3()),
-                 rgb:[color >> 16, (color >> 8) & 255, color & 255]});
+      const indices=mesh.geometry.index?.array ?? Array.from({length:positions.count},(_,i)=>i);
+      draw.push({mesh, positions, indices, cameraPoints:Array.from({length:positions.count}, () => new T.Vector3()),
+                 rgba:new Uint32Array(Uint8Array.of(color >> 16, color >> 8, color, 255).buffer)[0]});
     });
   }
   const data = new Uint8ClampedArray(width * height * 4);
+  const pixels=new Uint32Array(data.buffer);
+  const [water,sky]=new Uint32Array(Uint8Array.of(50,98,120,255,156,191,219,255).buffer);
   const depth = new Float32Array(width * height);
   const scan = rows ?? Array.from({length:height}, (_, i) => i);
   const first = new Int32Array(height+1);
@@ -43,7 +46,7 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
   const frustum = new T.Frustum(), transform = new T.Matrix4();
   let focal;
 
-  function triangle(a, b, c, rgb) {
+  function triangle(a, b, c, rgba) {
     const za = -1/a.z, zb = -1/b.z, zc = -1/c.z;
     const ax = width/2+focal*a.x*za, ay = height/2-focal*a.y*za;
     const bx = width/2+focal*b.x*zb, by = height/2-focal*b.y*zb;
@@ -54,6 +57,7 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
     const xmax = Math.min(width-1, Math.floor(Math.max(ax,bx,cx)-.5));
     const ymin = Math.max(0, Math.ceil(Math.min(ay,by,cy)-.5));
     const ymax = Math.min(height-1, Math.floor(Math.max(ay,by,cy)-.5));
+    if (ymin > ymax || xmin > xmax) return;
     let x0 = ax, y0 = ay, x1 = bx, y1 = by, x2 = cx, y2 = cy;
     if (y1 < y0) { [x0,x1] = [x1,x0]; [y0,y1] = [y1,y0]; }
     if (y2 < y1) { [x1,x2] = [x2,x1]; [y1,y2] = [y2,y1]; }
@@ -61,7 +65,6 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
     const slope02 = (x2-x0)/(y2-y0);
     const slope01 = y1 > y0 ? (x1-x0)/(y1-y0) : 0;
     const slope12 = y2 > y1 ? (x2-x1)/(y2-y1) : 0;
-    if (ymin > ymax || xmin > xmax) return;
     for (let line = first[ymin]; line < first[ymax+1]; line++) {
       const y = scan[line];
       const py = y+.5;
@@ -77,13 +80,13 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
         const invZ = za + wb*(zb-za) + wc*(zc-za), i = y*width+x;
         if (invZ <= depth[i]) continue;
         depth[i] = invZ;
-        data[4*i] = rgb[0]; data[4*i+1] = rgb[1]; data[4*i+2] = rgb[2];
+        pixels[i] = rgba;
       }
     }
   }
 
-  function clippedTriangle(a, b, c, near, rgb) {
-    if (Math.max(a.z,b.z,c.z) <= -near) return triangle(a,b,c,rgb);
+  function clippedTriangle(a, b, c, near, rgba) {
+    if (Math.max(a.z,b.z,c.z) <= -near) return triangle(a,b,c,rgba);
     if (Math.min(a.z,b.z,c.z) >= -near) return;
     const clipped = [];
     let previous = c;
@@ -94,7 +97,7 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
       if (vertex.z < -near) clipped.push(vertex);
       previous = vertex;
     }
-    for (let i=2; i<clipped.length; i++) triangle(clipped[0],clipped[i-1],clipped[i],rgb);
+    for (let i=2; i<clipped.length; i++) triangle(clipped[0],clipped[i-1],clipped[i],rgba);
   }
 
   return function render(camera) {
@@ -102,25 +105,19 @@ export function createPileCamera(layout, boat, width, height, drawMarker = false
     const rotation = camera.matrixWorld.elements;
     for (const y of scan) {
       const vertical = rotation[5]*(height/2-y-.5)/focal - rotation[9];
-      for (let x = 0; x < width; x++) {
-        const sky = vertical + rotation[1]*(x+.5-width/2)/focal > 0, i = 4*(y*width+x);
-        data[i] = sky ? 156 : 50; data[i+1] = sky ? 191 : 98; data[i+2] = sky ? 219 : 120; data[i+3] = 255;
-      }
+      const color=x=>vertical+rotation[1]*(x+.5-width/2)/focal>0?sky:water;
+      const first=color(0),offset=y*width;
+      if (first===color(width-1)) pixels.fill(first,offset,offset+width);
+      else for (let x=0;x<width;x++) pixels[offset+x]=color(x);
     }
     depth.fill(0);
     frustum.setFromProjectionMatrix(transform.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
-    for (const {mesh, positions, cameraPoints, rgb} of draw) {
+    for (const {mesh, positions, indices, cameraPoints, rgba} of draw) {
       if (!mesh.visible || !frustum.intersectsObject(mesh)) continue;
       transform.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
       for (let i=0; i<positions.count; i++) cameraPoints[i].fromBufferAttribute(positions,i).applyMatrix4(transform);
-      const index = mesh.geometry.index;
-      const count = index ? index.count : positions.count;
-      for (let i=0; i<count; i+=3) {
-        const a = index ? index.getX(i) : i;
-        const b = index ? index.getX(i+1) : i+1;
-        const c = index ? index.getX(i+2) : i+2;
-        clippedTriangle(cameraPoints[a],cameraPoints[b],cameraPoints[c],camera.near,rgb);
-      }
+      for (let i=0; i<indices.length; i+=3)
+        clippedTriangle(cameraPoints[indices[i]],cameraPoints[indices[i+1]],cameraPoints[indices[i+2]],camera.near,rgba);
     }
     return {data,width,height};
   };

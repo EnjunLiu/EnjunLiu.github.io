@@ -1,4 +1,4 @@
-import * as T from './vendor/three/build/three.module.min.js';
+import * as T from './vendor/three/build/three.core.min.js';
 
 const mm = 0.001;
 const waterline = 25;

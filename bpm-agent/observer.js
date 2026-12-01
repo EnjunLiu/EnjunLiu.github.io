@@ -13,7 +13,7 @@ export function attachObserver({boat, readout, canvas, draw, resize}) {
   let time = 0, frame = 0;
 
   function redraw() {
-    if (frame) return;
+    if (frame || output.hidden) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       const w = Math.max(1, Math.round(output.clientWidth));
@@ -83,7 +83,6 @@ export function attachObserver({boat, readout, canvas, draw, resize}) {
   new ResizeObserver(redraw).observe(output);
   return seconds => {
     time = seconds;
-    document.querySelector('#clock').textContent = seconds.toFixed(1) + ' s';
     redraw();
   };
 }
