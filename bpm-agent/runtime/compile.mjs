@@ -1,4 +1,4 @@
-export const flags = ['clang++', '-std=c++20', '-O1', '-fno-exceptions', '-DJSON_NOEXCEPTION', '-I.'];
+export const flags = ['clang++', '-std=c++20', '-O2', '-DNDEBUG', '-fno-exceptions', '-DJSON_NOEXCEPTION', '-I.'];
 
 export async function compileModel(runClang, source, headers, driver) {
   let diagnostic = '';

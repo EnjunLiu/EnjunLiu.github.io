@@ -18,9 +18,9 @@ export function waveSpectrum(weather,seed=0) {
   }
   const bands=[];
   let random=seed>>>0;
-  function phase(){
+  function draw(){
     random=(Math.imul(1664525,random)+1013904223)>>>0;
-    return 2*Math.PI*random/4294967296;
+    return random/4294967296;
   }
   if(weather.spectrum){
     for(const [frequencyHz,fromDeg,varianceM2] of weather.spectrum){
@@ -32,7 +32,7 @@ export function waveSpectrum(weather,seed=0) {
         kh-=(kh*t-x)/(t+kh*(1-t*t));
       }
       const k=kh/depth;
-      bands.push(band(-k*Math.sin(from),-k*Math.cos(from),omega,Math.sqrt(2*varianceM2/(1+.16**2)),phase()));
+      bands.push(band(-k*Math.sin(from),-k*Math.cos(from),omega,Math.sqrt(2*varianceM2/(1+.16**2)),2*Math.PI*draw()));
     }
   }else{
     const from=weather.waveFromDeg*Math.PI/180;
@@ -46,18 +46,20 @@ export function waveSpectrum(weather,seed=0) {
   }
   if(weather.windSpeed10mMps>0){
     const u19=weather.windSpeed10mMps*1.95**.11,cutoff=.74*(gravity/(2*Math.PI*u19))**4;
-    const density=.0081*gravity**2/(2*Math.PI)**4,spread=Math.acos(8/(3*Math.PI));
+    const density=.0081*gravity**2/(2*Math.PI)**4;
     random=(seed^0xa511e9b3)>>>0;
     for(let i=0;i<4;i++){
       const low=.5+.15*i,high=low+.15;
       const start=Math.exp(-cutoff/low**4),end=Math.exp(-cutoff/high**4);
       const variance=density*(end-start)/(4*cutoff);
       if(variance===0)continue;
-      for(const sign of [-1,1]){
-        const quantile=.5+sign*(i%2?-.25:.25);
+      for(let half=0;half<2;half++){
+        const quantile=.5*(half+draw());
         const f=(-cutoff/Math.log(start+(end-start)*quantile))**.25,omega=2*Math.PI*f,k=omega**2/gravity;
-        const from=weather.windFromDeg*Math.PI/180+sign*spread;
-        bands.push(band(-k*Math.sin(from),-k*Math.cos(from),omega,Math.sqrt(variance/(1+.16**2)),phase()));
+        let spread;
+        do{spread=draw()*Math.PI/2;}while(draw()>Math.cos(spread)**2);
+        const from=weather.windFromDeg*Math.PI/180+(half===i%2?-spread:spread);
+        bands.push(band(-k*Math.sin(from),-k*Math.cos(from),omega,Math.sqrt(variance/(1+.16**2)),2*Math.PI*draw()));
       }
     }
   }

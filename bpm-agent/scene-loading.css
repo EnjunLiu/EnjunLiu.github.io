@@ -1,0 +1,38 @@
+#page-loading {
+  position:fixed;
+  inset:0;
+  z-index:10;
+  display:grid;
+  place-items:center;
+  background:#11171c;
+}
+
+#page-loading ~ :is(header, main) {visibility:hidden}
+
+#scene-progress {
+  width:min(300px, 64vw);
+  height:4px;
+  overflow:hidden;
+  border-radius:4px;
+  background:#83d6bb;
+}
+
+#scene-progress::after {
+  content:"";
+  display:block;
+  height:100%;
+  background:#34434d;
+  transform-origin:right;
+  transform:scaleX(var(--remaining, 1));
+  transition:transform 1.2s cubic-bezier(.2,.65,.35,1);
+  animation:loading-drift 40s cubic-bezier(.12,.7,.3,1) both;
+}
+
+@keyframes loading-drift {
+  from {scale:1 1}
+  to {scale:.4 1}
+}
+
+@media (prefers-reduced-motion:reduce) {
+  #scene-progress::after {animation:none;transition:none}
+}

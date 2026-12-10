@@ -86,7 +86,7 @@ export function createPileDiffraction(bands,radius,center,current) {
     const k=Math.hypot(b.kx,b.ky);
     const [height,gradient]=buildLayer(data,2*layer*i,k*radius,Math.atan2(b.ky,b.kx));
     crestBoundM+=b.amplitude*height;orbitBoundM+=b.amplitude*k*b.orbit*gradient;
-    return {...b,k,phase:b.phase+b.kx*center[0]+b.ky*center[1],intrinsic:b.omega-b.kx*current[0]-b.ky*current[1]};
+    return {band:b,k,phase:b.phase+b.kx*center[0]+b.ky*center[1],intrinsic:b.omega-b.kx*current[0]-b.ky*current[1]};
   });
   function add(values,x,y,time,weight=1){
     x-=center[0];y-=center[1];
@@ -97,17 +97,17 @@ export function createPileDiffraction(bands,radius,center,current) {
     const row=4*angles,w00=(1-fj)*(1-fv),w10=fj*(1-fv),w01=(1-fj)*fv,w11=fj*fv;
     const read=d=>w00*data[a+d]+w10*data[b+d]+w01*data[a+row+d]+w11*data[b+row+d];
     const scale=weight*Math.sqrt(rho);
-    for(const wave of waves){
-      const phase=wave.phase-wave.omega*time+wave.k*(r-radius);
-      const s=scale*wave.amplitude*Math.sin(phase),c=scale*wave.amplitude*Math.cos(phase);
-      const re=read(0),im=read(1),xr=read(2)*wave.k,xi=read(3)*wave.k;
-      const yr=read(layer)*wave.k,yi=read(layer+1)*wave.k;
+    for(const {band,k,phase:origin,intrinsic} of waves){
+      const phase=origin-band.omega*time+k*(r-radius);
+      const s=scale*band.amplitude*Math.sin(phase),c=scale*band.amplitude*Math.cos(phase);
+      const re=read(0),im=read(1),xr=read(2)*k,xi=read(3)*k;
+      const yr=read(layer)*k,yi=read(layer+1)*k;
       const gx=s*xr+c*xi,gy=s*yr+c*yi;
       values[0]+=s*re+c*im;values[1]+=gx;values[2]+=gy;
-      values[3]-=wave.intrinsic*wave.orbit*(c*xr-s*xi);
-      values[4]-=wave.intrinsic*wave.orbit*(c*yr-s*yi);
-      values[5]+=-wave.omega*(c*re-s*im)+current[0]*gx+current[1]*gy;
-      values[6]+=wave.orbit*gx;values[7]+=wave.orbit*gy;
+      values[3]-=intrinsic*band.orbit*(c*xr-s*xi);
+      values[4]-=intrinsic*band.orbit*(c*yr-s*yi);
+      values[5]+=-band.omega*(c*re-s*im)+current[0]*gx+current[1]*gy;
+      values[6]+=band.orbit*gx;values[7]+=band.orbit*gy;
       a+=2*layer;b+=2*layer;
     }
   }

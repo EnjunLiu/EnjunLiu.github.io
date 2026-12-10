@@ -1,4 +1,5 @@
 import * as T from './vendor/three/build/three.module.min.js';
+import {openSpectrum,waveProfiles,profileGLSL} from './open-sea-profiles.js';
 
 // Measured from the original HDR, using the same orientation as the visible sky.
 const sunDirection = new T.Vector3();
@@ -7,126 +8,321 @@ const sunUp = new T.Vector3();
 const airColor = new T.Color(.47, .62, .78);
 const waterColor = new T.Color(0x193c62);
 const shadowSize = 4096;
-const skyFile = './assets/kloofendal-48d-hdr.rgba16f.zlib';
-
-async function loadSky(weather,azimuth) {
-  const alternate = ['clear','overcast','backlight'].includes(weather);
-  const prefix = './assets/offshore/'+weather;
-  const embedded = !alternate && document.getElementById('sky-data')?.textContent;
-  const embeddedLighting = !alternate && document.getElementById('sky-lighting')?.textContent;
-  const [lighting,response]=await Promise.all([embeddedLighting ? JSON.parse(embeddedLighting) :
-    fetch(alternate?prefix+'-lighting.json':'./assets/kloofendal-48d-lighting.json').then(r=>{if(!r.ok)throw new Error('无法读取天空光照数据。');return r.json();}),
-    fetch(embedded ? 'data:application/octet-stream;base64,' + embedded : alternate?prefix+'.rgba16f.zlib':skyFile)]);
-  const {width,height,radianceScale,environmentSunCeiling} = lighting;
-  if (!response.ok || !response.body) throw new Error('无法读取实拍天空贴图。');
-  const buffer = await new Response(response.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer();
-  if (buffer.byteLength !== width * height * 8) throw new Error('实拍天空贴图数据不完整。');
-  const raw = new Uint16Array(buffer), indirect = raw.slice();
-  const {fromHalfFloat,toHalfFloat} = T.DataUtils;
-  const radiance=Float64Array.from({length:65536},(_,i)=>fromHalfFloat(i)*radianceScale);
-  const opaque=toHalfFloat(1),skyDiffuse=new T.Vector3(),skyX=new T.Vector3(),skyZ=new T.Vector3();
-  const longitude=Array.from({length:width},(_,x)=>((x+.5)/width-.5)*2*Math.PI-azimuth);
-  const east=longitude.map(Math.cos),north=longitude.map(Math.sin);
-  for (let y=0;y<height/2;y++) {
-    const cosine = Math.abs(Math.sin(((y+.5)/height-.5)*Math.PI));
-    const fresnel = .0204+.9796*(1-cosine)**5;
-    const weight=2*Math.PI*cosine*Math.sqrt(1-cosine*cosine)/(width*height);
-    const sideWeight=2*Math.PI*(1-cosine*cosine)/(width*height);
-    for (let x=0;x<width;x++) {
-      const src=4*((height-1-y)*width+x),dst=4*(y*width+x);
-      let r=radiance[raw[src]],g=radiance[raw[src+1]],b=radiance[raw[src+2]];
-      const keep=Math.min(1,environmentSunCeiling/Math.max(1e-8,.2126*r+.7152*g+.0722*b));
-      r*=keep;g*=keep;b*=keep;
-      skyDiffuse.x+=weight*r;skyDiffuse.y+=weight*g;skyDiffuse.z+=weight*b;
-      const wx=sideWeight*east[x],wz=sideWeight*north[x];
-      skyX.x+=wx*r;skyX.y+=wx*g;skyX.z+=wx*b;
-      skyZ.x+=wz*r;skyZ.y+=wz*g;skyZ.z+=wz*b;
-      if (keep<1) {
-        indirect[src]=toHalfFloat(r/radianceScale);
-        indirect[src+1]=toHalfFloat(g/radianceScale);
-        indirect[src+2]=toHalfFloat(b/radianceScale);
-      }
-      indirect[dst]=toHalfFloat((r*fresnel+.010*(1-fresnel))/radianceScale);
-      indirect[dst+1]=toHalfFloat((g*fresnel+.029*(1-fresnel))/radianceScale);
-      indirect[dst+2]=toHalfFloat((b*fresnel+.053*(1-fresnel))/radianceScale);
-      indirect[src+3]=indirect[dst+3]=opaque;
-    }
+export const vesselShadowGLSL=`
+  uniform sampler2D vesselDepth;
+  vec2 receiverSlope(vec3 p){
+    vec3 dx=dFdx(p),dy=dFdy(p);
+    float area=dx.x*dy.y-dy.x*dx.y;
+    return abs(area)>1.e-13?vec2(dx.z*dy.y-dy.z*dx.y,dx.x*dy.z-dy.x*dx.z)/area:vec2(0.);
   }
-  function panorama(data) {
-    const map = new T.DataTexture(data,width,height,T.RGBAFormat,T.HalfFloatType);
-    map.mapping=T.EquirectangularReflectionMapping;
+  float vesselVisibility(vec3 p){
+    if(any(greaterThan(abs(p-.5),vec3(.498))))return 1.;
+    vec2 size=vec2(textureSize(vesselDepth,0)),pixel=p.xy*size-.5,f=fract(pixel);
+    vec2 slope=receiverSlope(p);float light=0.;
+    for(int y=0;y<2;y++)for(int x=0;x<2;x++){
+      ivec2 texel=ivec2(floor(pixel))+ivec2(x,y);
+      vec2 offset=(vec2(texel)+.5)/size-p.xy,weight=mix(1.-f,f,vec2(x,y));
+      light+=weight.x*weight.y*step(p.z+dot(offset,slope)-.000025,texelFetch(vesselDepth,texel,0).r);
+    }
+    return light;
+  }`;
+const receiverShadows=T.ShaderChunk.shadowmap_pars_fragment.replace(
+  /(#elif defined\( SHADOWMAP_TYPE_PCF_SOFT \))([\s\S]*?)(#elif defined\( SHADOWMAP_TYPE_VSM \))/,
+  (_,pcf,taps,next)=>`${pcf}
+    vec2 slope=receiverSlope(shadowCoord.xyz);
+    #define compareReceiver(sm,tap,depth) texture2DCompare(sm,tap,(depth)+dot((tap)-shadowCoord.xy,slope))
+    ${taps.replaceAll('texture2DCompare(', 'compareReceiver(')}
+    #undef compareReceiver
+    ${next}`).replace('return mix( 1.0, shadow, shadowIntensity );','return mix(1.,min(shadow,vesselVisibility(vesselShadowPoint)),shadowIntensity);');
+
+const skyAzimuth=2.92;
+
+async function loadSky() {
+  const prefix='./assets/offshore/daylight-';
+  const lighting=await fetch(prefix+'lighting.json').then(r=>r.json());
+  const {width,height}=lighting,indirectHeight=384;
+  async function readTexture(name,pixelCount,stride){
+    const r=await fetch(prefix+name);
+    if(!r.ok)throw new Error('无法读取实拍天空贴图。');
+    const pixels=new Uint16Array(pixelCount*stride),bytes=new Uint8Array(pixels.buffer);
+    let offset=0;
+    for await(const chunk of r.body.pipeThrough(new DecompressionStream('deflate'))){
+      bytes.set(chunk,offset);offset+=chunk.length;
+    }
+    for(let i=stride;i<pixels.length;i++)pixels[i]+=pixels[i-stride];
+    return pixels;
+  }
+  const [panorama,indirect,reflection]=await Promise.all([
+    readTexture('sky.rgba16.zlib',width*height/2,4),readTexture('indirect.rgba16.zlib',2*indirectHeight**2,4),
+    readTexture('environment.rgb9e5-d16.zlib',1536*2048,2)
+  ]);
+  const sky=new T.DataTexture(panorama,width,height/2,T.RGBAFormat,T.HalfFloatType);
+  const indirectSky=new T.DataTexture(indirect,2*indirectHeight,indirectHeight,T.RGBAFormat,T.HalfFloatType);
+  const environment=new T.DataTexture(new Uint32Array(reflection.buffer),1536,2048,T.RGBFormat,T.UnsignedInt5999Type);
+  for(const map of [sky,indirectSky,environment]){
     map.colorSpace=T.LinearSRGBColorSpace;
-    map.wrapS=T.RepeatWrapping;
     map.magFilter=T.LinearFilter;
+    map.needsUpdate=true;
+  }
+  for(const map of [sky,indirectSky]){
+    map.wrapS=T.RepeatWrapping;
     map.minFilter=T.LinearMipmapLinearFilter;
     map.generateMipmaps=true;
-    map.needsUpdate=true;
-    return map;
   }
-  const skyIrradiance=new T.Matrix3().set(skyX.x,skyDiffuse.x,skyZ.x,skyX.y,skyDiffuse.y,skyZ.y,skyX.z,skyDiffuse.z,skyZ.z);
-  return {sky:panorama(raw),indirectSky:panorama(indirect),lighting,skyDiffuse,skyIrradiance};
+  environment.mapping=T.CubeUVReflectionMapping;
+  environment.minFilter=T.LinearFilter;
+  return {sky,indirectSky,environment,lighting};
 }
 
-// Both the sky dome and the underwater view use the same sky radiance.
-const skyGLSL = /* glsl */ `
-  uniform sampler2D skyMap;
+export const effectiveEarthRadius=7430000,marineLayerHeight=650;
+const earthCurveGLSL=`float earthDrop(vec2 offset){return dot(offset,offset)/${(2*effectiveEarthRadius).toFixed(1)};}`;
+const airColumnGLSL=`
+  uniform vec2 marineExtinction;uniform float waterLevel;
+  float airColumn(vec3 ray){
+    float eye=cameraPosition.y-waterLevel,object=eye+ray.y,top=max(eye,object);
+    if(top<=0.)return 0.;
+    float base=max(0.,min(eye,object)),span=top-base,q=span/${marineLayerHeight.toFixed(1)};
+    float lengthInAir=length(ray)*(min(eye,object)<0.?span/abs(ray.y):1.);
+    float mean=q<.015?1.-q*(.5-q/6.):(1.-exp(-q))/q;
+    return marineExtinction.x*lengthInAir*exp(-base/${marineLayerHeight.toFixed(1)})*mean;
+  }`;
+const horizonGLSL = /* glsl */ `
   uniform sampler2D indirectSkyMap;
   uniform float skyRadianceScale;
   uniform float skyAzimuth;
-  uniform float marineExtinction;
+  uniform vec2 marineExtinction;
+  uniform vec4 lensPlane;
+  uniform vec3 waterDiffuse,waterBeam;
+  uniform float wetExposure;
 
-  vec2 skyUV(vec3 d) {
-    return vec2((atan(d.z,d.x)+skyAzimuth)*.159154943 + .5, asin(clamp(d.y,0.,1.))*.318309886 + .5);
+  vec2 skyLatitude(float y,float horizonDip){
+    float elevation=asin(clamp(y,-1.,1.)),h=elevation+horizonDip;
+    const float width=radians(24.),lift=radians(5.5),knee=radians(.52);
+    float fade=max(0.,1.-abs(h)/width),inv=1./(abs(h)+knee);
+    float shift=horizonDip+lift*h*inv;
+    float scale=1.+fade*(fade*lift*knee*inv*inv-2.*sign(h)*shift/width);
+    return vec2(elevation+fade*fade*shift,scale);
   }
-
+  vec2 skyUV(vec3 d,float latitude) {
+    return vec2((atan(d.z,d.x)+skyAzimuth)*.159154943+.5,latitude*.318309886+.5);
+  }
+  vec2 skyFootprint(vec3 r,vec3 dr,float latitudeScale){
+    float h=max(1.e-10,dot(r.xz,r.xz));
+    return vec2(.159154943*dot(vec2(-r.z,r.x),dr.xz)/h,
+      latitudeScale*.318309886*(h*dr.y-r.y*dot(r.xz,dr.xz))/(dot(r,r)*sqrt(h)));
+  }
+  float portWetness(vec3 ray){
+    #if defined(DRY_PORT) || NUM_CLIPPING_PLANES > 0
+    return 0.;
+    #else
+    if(lensPlane.w!=.5)return lensPlane.w;
+    return 1.-smoothstep(-.001,.001,dot(normalize(ray),lensPlane.xyz));
+    #endif
+  }
+  vec3 airTransmission(float opticalDepth){return exp(-opticalDepth*vec3(.82,1.,1.40));}
   vec3 horizonLight(vec3 d){
-    return textureLod(indirectSkyMap,skyUV(normalize(vec3(d.x,.13,d.z))),6.).rgb*skyRadianceScale*1.23;
-  }
+    return textureLod(indirectSkyMap,skyUV(d,0.),0.).rgb*skyRadianceScale;
+  }`;
 
-  vec3 skyRadiance(vec3 d) {
-    vec3 light=texture2D(skyMap,skyUV(d)).rgb*skyRadianceScale;
-    if(marineExtinction>0.)light=mix(light,horizonLight(d),.65*exp(-22.*max(0.,d.y)));
+const subseaGLSL = /* glsl */ `
+  uniform highp sampler3D hullUnderlight;
+  uniform sampler2D vesselPenumbra;
+  uniform mat4 vesselShadowMatrix;
+  uniform vec4 lightPile;
+  uniform vec2 shadowFootprint;
+  uniform vec3 submergedSun,submergedBeam,submergedSky,waterBack,waterScatter;
+  uniform sampler2D waterSight;
+  uniform vec4 sightSize;
+  uniform float sightLogRange,sightColor;
+
+  vec2 positiveRun(float b,float v){
+    if(abs(v)<.000001)return b>=0.?vec2(0.,1.):vec2(1.,0.);
+    float t=clamp(-b/v,0.,1.);
+    return v>0.?vec2(t,1.):vec2(0.,t);
+  }
+  vec2 diskRun(vec2 p,vec2 v){
+    float a=dot(v,v),b=dot(p,v),c=dot(p,p)-lightPile.z*lightPile.z;
+    if(a<.0000001)return c<0.?vec2(0.,1.):vec2(1.,0.);
+    float det=b*b-a*c;
+    if(det<=0.)return vec2(1.,0.);
+    return clamp((-b+vec2(-1.,1.)*sqrt(det))/a,0.,1.);
+  }
+  vec2 pileShadowRun(vec3 origin,vec3 delta,float d0,float d1){
+    vec2 axis=normalize(sunDirection.xz);
+    mat2 basis=mat2(axis,vec2(-axis.y,axis.x));
+    vec2 p=(origin.xz-lightPile.xy)*basis,v=delta.xz*basis;
+    float tanWater=length(submergedSun.xz)/submergedSun.y;
+    float reach=d0*tanWater+lightPile.w*length(sunDirection.xz)/sunDirection.y,change=(d1-d0)*tanWater;
+    vec2 a=positiveRun(-p.x,-v.x),b=positiveRun(p.x+reach,v.x+change);
+    vec2 c=positiveRun(lightPile.z+p.y,v.y),d=positiveRun(lightPile.z-p.y,-v.y);
+    vec2 run=vec2(max(max(a.x,b.x),max(c.x,d.x)),min(min(a.y,b.y),min(c.y,d.y)));
+    if(run.x>=run.y)run=vec2(1.,0.);
+    a=diskRun(p,v);b=diskRun(p+vec2(reach,0.),v+vec2(change,0.));
+    if(a.y>a.x)run=vec2(min(run.x,a.x),max(run.y,a.y));
+    if(b.y>b.x)run=vec2(min(run.x,b.x),max(run.y,b.y));
+    return run.y>run.x?run:vec2(0.);
+  }
+  float waterSky(vec3 p,float depth){
+    vec3 dims=vec3(textureSize(hullUnderlight,0));
+    float r=max(lightPile.z,length(p.xz-lightPile.xy));
+    vec3 pile=vec3(sqrt(1.-lightPile.z/r),depth/(depth+lightPile.z),lightPile.w/(lightPile.w+lightPile.z));
+    return textureLod(hullUnderlight,(pile*vec3(79.,47.,79.)+.5)/dims,0.).a;
+  }
+  vec3 waterShadowCoord(vec3 p,float depth){
+    return (vesselShadowMatrix*vec4(p+depth*(submergedSun/submergedSun.y-sunDirection/sunDirection.y),1.)).xyz*.5+.5;
+  }
+  float hullSun(float depth,vec3 coord,vec2 span){
+    vec2 radius=shadowFootprint*(.045+.13*depth),width=abs(span)+radius;
+    if(any(greaterThan(abs(coord.xy-.5),.5+width)))return 1.;
+    vec2 crossAxis=length(span)>0.?normalize(vec2(-span.y,span.x)):vec2(0.,1.);
+    vec2 along=length(span)>length(radius)?span:radius*vec2(crossAxis.y,-crossAxis.x);
+    vec2 mask=textureGrad(vesselPenumbra,coord.xy,along,radius*crossAxis).rg;
+    float behind=smoothstep(-.002,.002,coord.z-mask.g/max(.0001,mask.r));
+    return 1.-mask.r*behind;
+  }
+  float pathFraction(float u,float k){
+    return abs(k)<.001?u:-log(mix(1.,exp(clamp(-k,-80.,60.)),u))/k;
+  }
+  vec2 pathMass(vec2 t,float k){
+    return abs(k)<.001?t:(1.-exp(clamp(-t*k,-80.,60.)))/(1.-exp(clamp(-k,-80.,60.)));
+  }
+  vec3 waterIntegral(vec3 k,float d0,float d1,float range){
+    vec3 a=k*d0,b=k*d1+waterBack*range,h=abs(b-a);
+    vec3 mean=mix(vec3(1.)-.5*h,(1.-exp(-h))/max(h,vec3(.00001)),greaterThan(h,vec3(.001)));
+    return exp(-min(a,b))*mean*range;
+  }
+  vec3 beamIntegral(float d0,float d1,float range){
+    return submergedBeam.g>0.?waterIntegral(waterBeam/submergedSun.y,d0,d1,range):vec3(0.);
+  }
+  vec4 pathVisibility(vec3 origin,vec3 ray,float d0,float d1,float range,vec3 beam){
+    float k=waterBack.g*range+waterDiffuse.g*(d1-d0);
+    vec2 t=vec2(pathFraction(.211325,k),pathFraction(.788675,k));
+    float sky=.5*(waterSky(origin+t.x*range*ray,mix(d0,d1,t.x))+waterSky(origin+t.y*range*ray,mix(d0,d1,t.y)));
+    vec3 sunlight=vec3(1.);
+    vec3 peak=beam*submergedBeam*waterScatter*(5.95*wetExposure);
+    if(max(peak.r,max(peak.g,peak.b))>.00006){
+      k=waterBack.g*range+waterBeam.g*(d1-d0)/submergedSun.y;
+      vec2 blocked=pileShadowRun(origin,range*ray,d0,d1),depths=mix(vec2(d0),vec2(d1),blocked);
+      vec3 litBeam=beam;
+      if(blocked.y>blocked.x)litBeam-=exp(-waterBack*range*blocked.x)*waterIntegral(waterBeam/submergedSun.y,depths.x,depths.y,range*(blocked.y-blocked.x));
+      vec3 start=waterShadowCoord(origin,d0),end=waterShadowCoord(origin+range*ray,d1),delta=end-start;
+      vec2 width=shadowFootprint*(.045+.13*max(d0,d1));
+      if(blocked.y-blocked.x<.999999&&all(greaterThan(max(start.xy,end.xy),-width))&&all(lessThan(min(start.xy,end.xy),1.+width))){
+        vec2 mass=pathMass(blocked,k);
+        float gap=mass.y-mass.x,light=0.;
+        for(int i=0;i<8;i++){
+          vec3 u=(vec3(0.,.5,1.)+float(i))*((1.-gap)/8.);
+          u+=step(vec3(mass.x),u)*gap;
+          float s=pathFraction(u.y,k),t0=pathFraction(u.x,k),t1=u.z>=.999999?1.:pathFraction(u.z,k);
+          light+=hullSun(mix(d0,d1,s),start+s*delta,(t1-t0)*delta.xy);
+        }
+        litBeam*=light/8.;
+      }
+      sunlight=clamp(litBeam/max(beam,vec3(1.e-12)),0.,1.);
+    }
+    return vec4(sunlight,sky);
+  }
+  vec3 waterRadiance(vec3 ray,float d0,float d1,float range,vec4 visible,vec3 beam){
+    vec3 diffuse=waterIntegral(waterDiffuse,d0,d1,range);
+    vec3 source=diffuse*submergedSky*(.9+.34*ray.y)*visible.a;
+    if(submergedBeam.g>0.){
+      float h=1.36-1.2*dot(ray,submergedSun),phase=.45+.55*.64/(h*sqrt(h));
+      source+=submergedBeam*(.46*(diffuse-beam)*visible.a+beam*visible.rgb*phase);
+    }
+    return waterScatter*source;
+  }
+  vec3 waterVolume(vec3 origin,vec3 ray,float d0,float d1,float range){
+    vec3 beam=beamIntegral(d0,d1,range);
+    return waterRadiance(ray,d0,d1,range,pathVisibility(origin,ray,d0,d1,range,beam),beam);
+  }
+  vec2 sightUV(int slice,vec2 uv){
+    return (vec2(slice%8,slice/8)+(.5+uv*(sightSize.xy-1.))/sightSize.xy)/vec2(8.,4.);
+  }
+  vec3 portVolume(vec3 ray,float d0,float d1,float range){
+    #ifdef SUBSEA_REFERENCE
+    vec3 light=waterVolume(cameraPosition,ray,d0,d1,range);
+    #else
+    vec2 uv=gl_FragCoord.xy/sightSize.zw;
+    float z=min(31.,log2(1.+range)*sightLogRange);
+    int lo=int(z);
+    vec4 visibility=mix(textureLod(waterSight,sightUV(lo,uv),0.),textureLod(waterSight,sightUV(min(31,lo+1),uv),0.),fract(z));
+    if(sightColor>.5)return visibility.rgb;
+    vec3 light=waterRadiance(ray,d0,d1,range,visibility,beamIntegral(d0,d1,range));
+    #endif
     return light;
   }
+  float farPath(vec3 ray,float depth){
+    float range=10./waterBack.g;
+    if(ray.y>0.&&depth>.01)range=min(range,depth/ray.y);
+    return range;
+  }
+`;
 
-  vec3 underwaterLight(vec3 ray,float depth,float turbidity,vec3 sun){
-    vec3 scatter=mix(vec3(.029,.072,.098),vec3(.044,.093,.102),turbidity);
-    vec3 absorb=mix(vec3(.50,.24,.16),vec3(.94,.57,.48),turbidity);
-    float up=.90+.45*ray.y+.125*ray.y*ray.y;
-    return scatter*exp(-depth*absorb)*up*(1.+.28*max(0.,dot(ray,sun))*max(0.,ray.y));
+export const skyGLSL = /* glsl */ `
+  ${horizonGLSL}
+  uniform sampler2D skyMap;
+  vec3 skyRadiance(vec3 ray,float horizonDip){
+    vec2 uv=skyUV(ray,skyLatitude(ray.y,horizonDip).x)*vec2(1.,2.)-vec2(0.,1.);
+    vec2 dx=dFdx(uv),dy=dFdy(uv);
+    dx.x-=round(dx.x);dy.x-=round(dy.x);
+    return textureGrad(skyMap,uv,dx,dy).rgb*skyRadianceScale;
   }
 
-  vec3 skyReflection(vec3 d,float blur) {
-    vec3 radiance=texture2D(indirectSkyMap,skyUV(d),.6+1.5*blur).rgb*skyRadianceScale;
-    return mix(vec3(.008,.035,.065),radiance,smoothstep(-.06,.035,d.y));
+`;
+
+const waterFresnelGLSL = `
+  vec2 waterReflectance(float cosine){
+    float c=clamp(cosine,0.,1.),eta2=1.333*1.333,k=sqrt(eta2-1.+c*c);
+    vec2 r=(vec2(c,eta2*c)-k)/(vec2(c,eta2*c)+k);
+    return r*r;
+  }
+  float waterFresnel(float cosine){
+    return dot(waterReflectance(cosine),vec2(.5));
+  }
+`;
+
+export const sprayReflectionGLSL = `
+  ${skyGLSL}
+  ${waterFresnelGLSL}
+  vec4 sprayReflection(vec3 position,vec3 normal,float coverage){
+    vec3 view=normalize(cameraPosition-position),ray=reflect(-view,normal);
+    vec3 light=mix(vec3(.008,.035,.065),skyRadiance(ray,0.),smoothstep(-.06,.035,ray.y));
+    return vec4(light,coverage*waterFresnel(abs(dot(view,normal))));
   }
 `;
 
 const waveNoiseGLSL = /* glsl */ `
-  float noiseHash(vec2 p) {
-    vec3 h = fract(vec3(p.xyx) * .1031);
-    h += dot(h, h.yzx + 33.33);
-    return fract((h.x + h.y) * h.z);
+  uint seaHash(ivec2 cell,uint seed){
+    uint h=uint(cell.x)*0x9e3779b9u^uint(cell.y)*0x85ebca6bu^seed;
+    h=(h^(h>>16u))*0x7feb352du;
+    h=(h^(h>>15u))*0x846ca68bu;
+    return h^(h>>16u);
   }
-
-  float seaNoise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    f = f*f*(3.-2.*f);
-    return mix(mix(noiseHash(i), noiseHash(i+vec2(1.,0.)), f.x),
-               mix(noiseHash(i+vec2(0.,1.)), noiseHash(i+1.), f.x), f.y);
+  vec3 windCorner(ivec2 cell,vec2 d){
+    const vec2 dirs[8]=vec2[8](vec2(1,0),vec2(.7071,.7071),vec2(0,1),vec2(-.7071,.7071),
+      vec2(-1,0),vec2(-.7071,-.7071),vec2(0,-1),vec2(.7071,-.7071));
+    vec2 g=dirs[seaHash(cell,0u)&7u];
+    float w=max(0.,.5-dot(d,d)),w2=w*w,v=dot(g,d);
+    return vec3(w2*w2*v,w2*w*(w*g-8.*v*d));
+  }
+  vec3 windNoise(vec2 p){
+    vec2 cell=floor(p+.366025404*(p.x+p.y));
+    vec2 d=p-cell+.211324865*(cell.x+cell.y),next=d.x>d.y?vec2(1,0):vec2(0,1);
+    ivec2 i=ivec2(cell);
+    return 44.*(windCorner(i,d)+windCorner(i+ivec2(next),d-next+.211324865)+windCorner(i+1,d-.577350269));
   }
 `;
 
 const hullWavesGLSL = /* glsl */ `
   uniform vec4 boatWakes[2];
   uniform float vesselScale;
-  vec4 hullWaves(vec2 p,vec2 dx,vec2 dy){
+  vec3 hullWaves(vec2 p,vec2 dx,vec2 dy){
     vec2 offset=p-boatWakes[0].xy,velocity=boatWakes[0].zw;
     float speed2=dot(velocity,velocity);
-    if(speed2<.16*vesselScale || dot(offset,offset)>400.*vesselScale*vesselScale)return vec4(0.);
+    if(speed2<.16*vesselScale || dot(offset,offset)>400.*vesselScale*vesselScale)return vec3(0.);
     vec2 forward=velocity*inversesqrt(speed2),side=vec2(-forward.y,forward.x);
     float kx=1.225*9.81/speed2,amp=.044*min(speed2,9.*vesselScale)*smoothstep(.16,.8,speed2/vesselScale);
-    vec4 result=vec4(0.);
+    vec3 result=vec3(0.);
     for(int i=0;i<2;i++){
       vec2 delta=p-boatWakes[i].xy;
       float x=dot(delta,forward),y=dot(delta,side),aft=max(-x,0.);
@@ -139,68 +335,9 @@ const hullWavesGLSL = /* glsl */ `
       float peak=cos(phase);
       float along=x<0.?(.22/vesselScale-band*(.354+.08*band)/width):-10.*x/(vesselScale*vesselScale);
       vec2 grad=along*forward-(band/width)*sign(y)*side;
-      result.xyz+=amplitude*vec3(peak,peak*grad-sin(phase)*k);
-      result.w=max(result.w,envelope*smoothstep(.55,1.,peak)*smoothstep(.30,.9,speed2/vesselScale));
+      result+=amplitude*vec3(peak,peak*grad-sin(phase)*k);
     }
     return result;
-  }
-`;
-
-const waterDetailsGLSL = /* glsl */ `
-  uniform vec3 sunDirection;
-  uniform vec3 solarIrradiance;
-  uniform vec2 surfaceCurrent;
-  uniform vec4 wakeTrail[13];
-  uniform vec2 wakeDrive[13];
-  uniform int wakeLength;
-  uniform vec4 wakeBounds;
-
-  float propellerFoam(vec2 p,float crest){
-    if(p.x<wakeBounds.x || p.y<wakeBounds.y || p.x>wakeBounds.z || p.y>wakeBounds.w)return 0.;
-    vec2 water=p-surfaceCurrent*oceanTime;
-    float eddy=seaNoise(water*.83+1.5*seaNoise(water*.33-oceanTime*.12));
-    float bubbles=seaNoise(water*5.3+2.7*eddy-oceanTime*.23);
-    vec2 q=p+vec2(eddy-.5,bubbles-.5)*(.48*vesselScale);
-    float fragments=smoothstep(.26,.72,seaNoise(water*13.+2.*seaNoise(water*3.7)));
-    float foam=0.;
-    for(int i=1;i<13;i++){
-      if(i>=wakeLength)break;
-      for(int j=0;j<2;j++){
-        vec2 a=j==0?wakeTrail[i-1].xy:wakeTrail[i-1].zw;
-        vec2 b=j==0?wakeTrail[i].xy:wakeTrail[i].zw;
-        vec2 ab=b-a;
-        float t=clamp(dot(q-a,ab)/max(.0001,dot(ab,ab)),0.,1.);
-        vec2 offset=q-a-t*ab;
-        float air=mix(wakeDrive[i-1][j],wakeDrive[i][j],t);
-        float age=.5*(float(i)-1.+t);
-        float width=(.32+.08*age)*vesselScale;
-        float breakup=mix(1.,fragments,smoothstep(.5,2.5,age));
-        foam=max(foam,air*breakup*exp(-dot(offset,offset)/(width*width)));
-      }
-    }
-    float froth=smoothstep(.28,.71,.54*eddy+.46*bubbles+.10*crest);
-    return min(1.,1.8*foam)*(.38+.62*froth);
-  }
-
-  float wakeFoam(vec2 p) {
-    float foam = 0.;
-    for (int i=0;i<2;i++) {
-      vec4 boat = boatWakes[i];
-      float speed = length(boat.zw);
-      vec2 delta = p-boat.xy;
-      float trailLength = min(24.,4.+8.*speed);
-      if (speed < .025 || dot(delta,delta) > trailLength*trailLength) continue;
-      vec2 heading = boat.zw/speed;
-      float along = -dot(delta,heading)-2.6;
-      float across = abs(dot(delta,vec2(-heading.y,heading.x)));
-      float band = (across-.24-.21*along)/(.06+.032*max(along,0.));
-      float arms = exp(-band*band)*(.55+.45*sin(2.4*along-5.5*oceanTime));
-      float propWash = (1.-smoothstep(.16,.34,across))*exp(-.8*max(0.,along));
-      float envelope = smoothstep(0.,.55,along)*(1.-smoothstep(1.,trailLength,along));
-      float breaks = smoothstep(.32,.71,seaNoise(p*10.+oceanTime*vec2(.6,-.27)));
-      foam = max(foam, (.34*arms+.38*propWash)*breaks*envelope*smoothstep(.025,.25,speed));
-    }
-    return foam;
   }
 `;
 
@@ -209,6 +346,67 @@ const refractionGLSL = /* glsl */ `
   uniform sampler2D submergedDepth;
   uniform mat4 waterProjection;
   uniform mat4 inverseWaterProjection;
+  uniform vec3 vesselLow,vesselHigh;
+  uniform sampler2D boundaryColor,boundaryDepth;
+  uniform vec4 boundaryOrigin;
+  uniform vec4 boundaryRects[6];
+  uniform vec2 boundaryClip[6];
+  uniform vec4 wetMin;
+  uniform vec3 wetMax;
+
+  vec4 boundaryUV(vec3 p){
+    vec3 a=abs(p);vec2 face,uv;float z;
+    if(a.x>=a.y&&a.x>=a.z){
+      z=a.x;face=vec2(p.x>0.?0.:1.,0.);uv=vec2(sign(p.x)*p.z,p.y);
+    }else if(a.y>=a.z){
+      z=a.y;face=vec2(p.y>0.?2.:0.,p.y>0.?0.:1.);uv=vec2(p.x,sign(p.y)*p.z);
+    }else{
+      z=a.z;face=vec2(p.z>0.?1.:2.,1.);uv=vec2(-sign(p.z)*p.x,p.y);
+    }
+    float edge=.5/boundaryOrigin.w;
+    uv=clamp(.5+.5*uv/z,edge,1.-edge);
+    float index=face.x+3.*face.y;
+    vec4 rect=boundaryRects[int(index)];
+    return vec4((face+uv)/vec2(3.,2.),all(greaterThanEqual(uv,rect.xy))&&all(lessThanEqual(uv,rect.zw))?z:-z,index);
+  }
+
+  vec4 boundaryHit(vec3 origin,vec3 ray,vec2 interval,out float coverage){
+    coverage=0.;
+    if(boundaryOrigin.w==0.||interval.y<interval.x)return vec4(0.);
+    float offset=length(origin),along=dot(origin,ray);
+    float seed=max(interval.x,max(.12,.4*offset));
+    for(int i=0;i<6;i++){
+      vec3 p=origin+ray*min(seed,interval.y);
+      vec4 uv=boundaryUV(p);
+      float z=uv.z>0.?textureLod(boundaryDepth,uv.xy,0.).r:1.;
+      if(z<1.){
+        vec2 clip=boundaryClip[int(uv.w)];
+        vec3 q=p*(clip.x/(1.-z*clip.y))/uv.z;
+        float t=dot(q,ray)-along,last=min(seed,interval.y),previous=last,step=0.;
+        for(int j=0;j<4;j++){
+          if(t<interval.x-.015||t>interval.y+.015)break;
+          float error=length(q-origin-t*ray);
+          if(error<max(.012,1.7*length(q)/boundaryOrigin.w)){
+            vec4 c=textureLod(boundaryColor,uv.xy,0.);
+            coverage=c.a;return vec4(c.rgb,t);
+          }
+          float delta=t-last,next=t;
+          if(j>0&&abs(delta-step)>.001){
+            float secant=last-delta*(last-previous)/(delta-step);
+            if(secant>interval.x&&secant<interval.y&&abs(secant-t)<max(1.,.7*t))next=secant;
+          }
+          previous=last;last=next;step=delta;p=origin+next*ray;
+          uv=boundaryUV(p);z=uv.z>0.?textureLod(boundaryDepth,uv.xy,0.).r:1.;
+          if(z>=1.)break;
+          clip=boundaryClip[int(uv.w)];
+          q=p*(clip.x/(1.-z*clip.y))/uv.z;t=dot(q,ray)-along;
+        }
+      }
+      if(seed>=interval.y)break;
+      seed=i==4?interval.y:max(seed*3.5,interval.x+.2);
+    }
+    return vec4(0.);
+  }
 
   vec2 screenUV(vec3 point) {
     vec4 clip = waterProjection*vec4(point,1.);
@@ -226,16 +424,61 @@ const refractionGLSL = /* glsl */ `
     return vec4(point,valid);
   }
 
-  vec3 transmittedLight(vec3 surface, vec3 direction, vec3 scatter, vec3 extinction) {
+  float submergedGap(vec3 point,bool smoothDepth){
+    vec2 uv=screenUV(point),size=vec2(textureSize(submergedDepth,0));
+    if(point.z>=-.025||any(greaterThanEqual(abs(uv-.5),.5-.5/size)))return 1000.;
+    if(!smoothDepth){
+      float z=textureLod(submergedDepth,uv,0.).r;
+      return point.z+waterProjection[3].z/(2.*z-1.+waterProjection[2].z);
+    }
+    vec2 xy=uv*size-.5,f=fract(xy);
+    ivec2 cell=ivec2(floor(xy));
+    vec4 q=vec4(texelFetch(submergedDepth,cell,0).r,texelFetch(submergedDepth,cell+ivec2(1,0),0).r,
+      texelFetch(submergedDepth,cell+ivec2(0,1),0).r,texelFetch(submergedDepth,cell+ivec2(1,1),0).r);
+    float spread=max(max(q.x,q.y),max(q.z,q.w))-min(min(q.x,q.y),min(q.z,q.w));
+    if(spread>=abs(.035*waterProjection[3].z/point.z))f=step(vec2(.5),f);
+    float z=mix(mix(q.x,q.y,f.x),mix(q.z,q.w,f.x),f.y);
+    return point.z+waterProjection[3].z/(2.*z-1.+waterProjection[2].z);
+  }
+
+  vec3 transmittedLight(vec3 surface, vec3 direction, float cone, vec3 scatter, vec3 extinction) {
     vec3 eyeSurface = (viewMatrix*vec4(surface,1.)).xyz;
     vec3 ray = mat3(viewMatrix)*direction;
     vec3 up = mat3(viewMatrix)*vec3(0.,1.,0.);
     vec2 uv = screenUV(eyeSurface);
-    vec4 hit = submergedPoint(uv,eyeSurface,up);
+    vec3 inv=1./mix(vec3(.000001),direction,greaterThan(abs(direction),vec3(.000001)));
+    vec3 a=(vesselLow-surface)*inv,b=(vesselHigh-surface)*inv,lo=min(a,b),hi=max(a,b);
+    float start=max(.001,max(lo.x,max(lo.y,lo.z))),end=min(16.,min(hi.x,min(hi.y,hi.z)));
+    if(end>start){
+      float front=max(.0001,start-.02),g0=submergedGap(eyeSurface+front*ray,true);
+      for(int i=1;i<=9;i++){
+        float t=mix(start,end+.02,float(i)/9.),g1=submergedGap(eyeSurface+t*ray,false);
+        if(g0>0.&&g1<=0.){
+          float low=front,high=t,a=g0,b=g1;
+          for(int j=0;j<4;j++){
+            float m=mix(low,high,clamp(a/(a-b),.10,.90)),g=submergedGap(eyeSurface+m*ray,true);
+            if(g>0.){low=m;a=g;}else{high=m;b=g;}
+          }
+          if(a< -b){high=low;b=-a;}
+          if(-b<max(.045,-.014*(eyeSurface.z+high*ray.z))){
+            vec3 contact=eyeSurface+high*ray;
+            float footprint=cone*high*waterProjection[1].y*float(textureSize(submergedColor,0).y)/max(.025,-contact.z);
+            vec4 c=textureLod(submergedColor,screenUV(contact),log2(max(1.,footprint)));
+            float depth=max(0.,-high*direction.y);
+            float sky=.16+.84*waterSky(surface+high*direction,depth);
+            return mix(scatter,c.rgb*sky*exp(-waterDiffuse*depth)+(1.-c.a)*scatter,exp(-extinction*high));
+          }
+        }
+        front=t;g0=g1;
+      }
+    }
+    vec4 hit=submergedPoint(uv,eyeSurface,up);
     if (hit.w == 0.) return scatter;
+    vec3 primary=surface+(hit.xyz-eyeSurface)*mat3(viewMatrix);
+    if(all(greaterThanEqual(primary,vesselLow-.02))&&all(lessThanEqual(primary,vesselHigh+.02)))return scatter;
 
     float path = length(hit.xyz-eyeSurface), depth=max(0.,dot(eyeSurface-hit.xyz,up));
-    vec3 color = texture2D(submergedColor,uv).rgb;
+    vec4 color = texture2D(submergedColor,uv);
     float distanceAlongRay = (hit.z-eyeSurface.z)/min(ray.z,-.025);
     if (ray.z < -.025 && distanceAlongRay < 10.) {
       vec2 displaced = screenUV(eyeSurface+ray*distanceAlongRay);
@@ -246,25 +489,21 @@ const refractionGLSL = /* glsl */ `
         float blend = candidate.w*depthMatch*smoothstep(.002,.045,margin);
         path = mix(path,length(candidate.xyz-eyeSurface),blend);
         depth=mix(depth,max(0.,dot(eyeSurface-candidate.xyz,up)),blend);
-        color = mix(color,texture2D(submergedColor,displaced).rgb,blend);
+        color = mix(color,texture2D(submergedColor,displaced),blend);
       }
     }
-    float incomingCos=sqrt(1.-(1.-sunDirection.y*sunDirection.y)/(1.333*1.333));
-    return mix(scatter,color,exp(-extinction*(path+(physicalWaveSpectrum?depth/incomingCos:0.)))*hit.w);
+    return mix(scatter,color.rgb*exp(-waterDiffuse*depth)+(1.-color.a)*scatter,exp(-extinction*path)*hit.w);
   }
 `;
 
 export const wavesGLSL = /* glsl */ `
   uniform float oceanTime;
-  #ifndef physicalWaveSpectrum
-  #define physicalWaveSpectrum false
-  #endif
-  #ifndef WAVE_COUNT
-  #define WAVE_COUNT 1
-  #endif
   uniform vec4 physicalBands[WAVE_COUNT];
   uniform float physicalPhases[WAVE_COUNT];
   uniform vec4 orbitalFactors[WAVE_COUNT];
+  #ifdef FRAME_SPECTRUM
+  uniform vec4 frameBands[WAVE_COUNT];
+  #endif
   #ifndef PILE_DIFFRACTION
   #define PILE_DIFFRACTION 0
   #endif
@@ -300,132 +539,185 @@ export const wavesGLSL = /* glsl */ `
   #endif
   ${waveNoiseGLSL}
 
-  vec2 waveDomain(vec2 p) {
-    if (physicalWaveSpectrum) return p;
-    vec2 packet = p*.41 + oceanTime*vec2(-.047,-.019);
-    vec2 drift = vec2(seaNoise(packet),seaNoise(packet+vec2(23.3,8.1)))-.5;
-    return p+.54*drift;
-  }
-
-  // The footprint spans a pixel in the fragment shader or a mesh cell in the vertex shader.
-  vec3 waveBand(vec2 p, vec2 dx, vec2 dy, vec2 k, float height, float phase) {
-    float phaseStep = max(abs(dot(k,dx)),abs(dot(k,dy)));
-    float resolved = exp(-.24*phaseStep*phaseStep)*(1.-smoothstep(1.2,3.1,phaseStep));
-    float wavenumber = length(k);
-    float frequency = sqrt((9.81*wavenumber + .000074*pow(wavenumber,3.))*tanh(2.12*wavenumber));
-    float angle = dot(k,p)-frequency*oceanTime+phase;
-    // The skewed crest avoids the repeated round troughs of a plain sine grid.
-    float h=sin(angle)+.16*sin(2.*angle);
-    float dh=cos(angle)+.32*cos(2.*angle);
-    return (height*resolved)*vec3(h,k*dh);
-  }
-
-  #if defined(BREAKER_BODY) && !defined(WATER_PIXEL)
-  uniform float shoulderCos[WAVE_COUNT];
-  #endif
   #ifdef WATER_PIXEL
-  uniform vec3 packetWeights[WAVE_COUNT];
+  uniform float packetWeights[WAVE_COUNT];
   uniform vec4 sunSteps[WAVE_COUNT];
   #endif
-  vec2 wavePhaseWidth2(vec2 k,vec2 step,vec2 cellWidth2){
-    return mix(step*step,dot(k,k)*cellWidth2,.10);
+  #ifdef PROFILE_DIRS
+  ${profileGLSL}
+  #ifdef WATER_PIXEL
+  vec3 filteredWind(vec2 p,vec2 dx,vec2 dy);
+  #endif
+  uniform vec2 profileWindDir;
+  uniform vec2 waterPile,waterHull,contactRadius2;
+  uniform vec4 shortWaveResidual;
+  uniform float packetRatio;
+  vec3 profileMoment(vec2 axis){
+    vec2 d=vec2(dot(axis,profileWindDir),dot(axis,vec2(-profileWindDir.y,profileWindDir.x)));
+    return vec3(d*d,d.x*d.y);
   }
-  vec3 swellWaves(vec2 p,vec2 dx,vec2 dy,out vec2 orbit,out vec3 lostVariance,out vec3 relief,out vec4 packet){
-    relief=vec3(0.);packet=vec4(0.);
+  vec3 outsideContact(vec2 delta){
+    float u=clamp((dot(delta,delta)-contactRadius2.x)*contactRadius2.y,0.,1.);
+    return vec3(u*u*(3.-2.*u),12.*u*(1.-u)*contactRadius2.y*delta);
+  }
+  #endif
+  vec4 surfaceBlend(vec2 p){
+    #ifdef PROFILE_DIRS
+    vec3 g=outsideContact(p-waterHull);
+    vec3 h=outsideContact(p-waterPile);
+    g=vec3(g.x*h.x,g.yz*h.x+h.yz*g.x);
+    if(g.x==1.)return vec4(0.,1.,0.,0.);
+    if(g.x!=0.)return vec4(cos(1.57079633*g.x),sin(1.57079633*g.x),1.57079633*g.yz);
+    #endif
+    return vec4(1.,0.,0.,0.);
+  }
+  vec3 bandGain(int i,vec4 blend){
+    #ifdef PROFILE_DIRS
+    if(i<CONTACT_BANDS)return vec3(blend.x,-blend.y*blend.zw);
+    #endif
+    return vec3(1.,0.,0.);
+  }
+  vec2 shortWaveRms(vec2 local,vec4 blend){
+    #ifdef PROFILE_DIRS
+    return sqrt(max(vec2(.0001),shortWaveResidual.xy+blend.y*blend.y*shortWaveResidual.zw));
+    #else
+    return local;
+    #endif
+  }
+  vec3 swellRange(vec2 p,vec2 dx,vec2 dy,vec4 blend,int firstBand,int lastBand,bool packets,out vec2 orbit,out vec3 lostVariance,out vec2 relief,out vec3 packet){
+    relief=vec2(0.);packet=vec3(0.);
     orbit=vec2(0.);lostVariance=vec3(0.);
-    if (physicalWaveSpectrum) {
-      vec3 waves=vec3(0.);
-      vec2 cellWidth2=vec2(dot(dx,dx),dot(dy,dy));
-      for (int i=0;i<WAVE_COUNT;i++) {
-        vec4 band=physicalBands[i];
-        vec2 k=band.xy;
-        float phase=dot(k,p)-band.z*oceanTime+physicalPhases[i];
-        vec2 phaseStep=vec2(dot(k,dx),dot(k,dy));
-        vec2 q2=wavePhaseWidth2(k,phaseStep,cellWidth2);
-        float span2=max(q2.x,q2.y);
-        vec4 factors=orbitalFactors[i];
-        vec3 moment=vec3(factors.zw*factors.zw,factors.z*factors.w);
-        if(span2>=9.61){lostVariance+=1.1024*moment;continue;}
-        float footprint=sqrt(span2);
-        #ifdef WATER_PIXEL
-        vec2 first=1.+q2*(-1./24.+q2*(1./1920.-q2/322560.));
-        vec2 second=1.+q2*(-1./6.+q2*(1./120.-q2/5040.));
-        float fundamentalMean=first.x*first.y,harmonicMean=second.x*second.y;
-        #else
-        float transfer=exp(-.24*footprint*footprint);
-        float fundamentalMean=transfer,harmonicMean=transfer*transfer*transfer*transfer;
-        #endif
-        float resolved=fundamentalMean*(1.-smoothstep(1.2,3.1,footprint));
-        float harmonic=harmonicMean*(1.-smoothstep(.60,1.55,footprint));
-        float s=sin(phase),c=cos(phase);
-        float c2=1.-2.*s*s;
-        #ifdef WATER_PIXEL
-        vec2 w=packetWeights[i].xy*resolved;
-        packet+=vec4(w.x*s,w.x*c,.5*w.x*w.x,w.y*s);
-        vec4 stepPhase=sunSteps[i];
-        vec2 entry=vec2(s,c)*(1.+stepPhase.x)+vec2(c,-s)*stepPhase.y;
-        relief.x+=packetWeights[i].z*entry.x*(resolved+1.28*harmonic*entry.y);
-        relief.yz+=band.w*(resolved*(s*stepPhase.xz+c*stepPhase.yw)+.32*harmonic*stepPhase.yw*(c2*(1.+stepPhase.xz)-2.*s*c*stepPhase.yw));
-        #endif
-        #if defined(BREAKER_BODY) && !defined(WATER_PIXEL)
-        float shoulder=shoulderCos[i];
-        relief.x+=band.w*s*(1.-shoulder)*(resolved+.64*c*(1.+shoulder)*harmonic);
-        #endif
-        waves+=band.w*vec3(s*(resolved+.32*harmonic*c),k*(resolved*c+.32*harmonic*c2));
-        orbit+=band.w*k*dot(factors.xy,vec2(resolved*c,harmonic*c2));
-        lostVariance+=moment*((1.-resolved*resolved)+.1024*(1.-harmonic*harmonic));
-      }
-      #if PILE_DIFFRACTION && !defined(WATER_GRID_WIDTH)
-      vec2 diffractionOrbit;
-      waves+=pileDiffractionWaves(p,dx,dy,diffractionOrbit);
-      orbit+=diffractionOrbit;
+    vec3 waves=vec3(0.);
+    #ifdef PROFILE_DIRS
+    if(blend.x==0.)firstBand=max(firstBand,CONTACT_BANDS);
+    #endif
+    for (int i=firstBand;i<lastBand;i++) {
+      vec3 gain=bandGain(i,blend);
+      if(gain.x==0.)continue;
+      #ifdef FRAME_SPECTRUM
+      vec4 band=frameBands[i];
+      float phase=dot(band.xy,p)+band.z;
+      #else
+      vec4 band=physicalBands[i];
+      float phase=dot(band.xy,p)-band.z*oceanTime+physicalPhases[i];
       #endif
-      return waves;
+      gain.yz*=band.w;band.w*=gain.x;
+      vec2 k=band.xy;
+      vec2 phaseStep=vec2(dot(k,dx),dot(k,dy));
+      vec2 q2=phaseStep*phaseStep;
+      float span2=max(q2.x,q2.y);
+      vec4 factors=orbitalFactors[i];
+      vec3 moment=vec3(factors.zw*factors.zw,factors.z*factors.w)*(gain.x*gain.x);
+      if(span2>=9.61){lostVariance+=1.1024*moment;continue;}
+      #if defined(WATER_PIXEL) && !defined(GRID_OPTICS)
+      vec2 first=1.+q2*(-1./24.+q2*(1./1920.-q2/322560.));
+      vec2 second=1.+q2*(-1./6.+q2*(1./120.-q2/5040.));
+      float fundamentalMean=first.x*first.y,harmonicMean=second.x*second.y;
+      #else
+      float transfer=exp(-(q2.x+q2.y)/24.);
+      float fundamentalMean=transfer,harmonicMean=transfer*transfer*transfer*transfer;
+      #endif
+      float resolved=fundamentalMean,harmonic=harmonicMean;
+      if(span2>.36){
+        float footprint=sqrt(span2);
+        resolved*=1.-smoothstep(1.2,3.1,footprint);
+        harmonic*=1.-smoothstep(.60,1.55,footprint);
+      }
+      float s=sin(phase),c=cos(phase);
+      float c2=1.-2.*s*s;
+      #ifdef WATER_PIXEL
+      float w=packetWeights[i]*gain.x*resolved;
+      packet+=vec3(w*s,w*c,.5*w*w);
+      vec4 stepPhase=sunSteps[i];
+      relief+=band.w*(resolved*(s*stepPhase.xz+c*stepPhase.yw)+.32*harmonic*stepPhase.yw*(c2*(1.+stepPhase.xz)-2.*s*c*stepPhase.yw));
+      #endif
+      float height=s*(resolved+.32*harmonic*c);
+      waves+=band.w*vec3(height,k*(resolved*c+.32*harmonic*c2));
+      waves.yz+=height*gain.yz;
+      orbit+=band.w*k*dot(factors.xy,vec2(resolved*c,harmonic*c2));
+      lostVariance+=moment*((1.-resolved*resolved)+.1024*(1.-harmonic*harmonic));
     }
-    float exposure = mix(.52,1.,smoothstep(1.,12.,length(p)));
-    // Unequal wavelengths and a prevailing wind direction avoid cross-hatched waves.
-    return exposure*(waveBand(p,dx,dy,vec2(.81,.34),.017,.4)
-                   + waveBand(p,dx,dy,vec2(1.37,.23),.011,2.1)
-                   + waveBand(p,dx,dy,vec2(1.73,1.16),.008,4.7)
-                   + waveBand(p,dx,dy,vec2(2.86,.74),.007,1.3)
-                   + waveBand(p,dx,dy,vec2(3.49,2.58),.0052,5.8)
-                   + waveBand(p,dx,dy,vec2(5.48,.91),.0040,3.6)
-                   + waveBand(p,dx,dy,vec2(6.57,4.68),.0028,.7)
-                   + waveBand(p,dx,dy,vec2(9.27,2.14),.0022,2.8)
-                   + waveBand(p,dx,dy,vec2(-1.18,2.76),.0023,4.2));
+    #ifdef PROFILE_DIRS
+    if(packets&&blend.y>0.)for(int group=0;group<PROFILE_DIRS/4;group++){
+      vec4 across=packetLanes[2*group],along=packetLanes[2*group+1];
+      vec2 xSpan=vec2(dot(across.xy,dx),dot(along.xy,dx)),ySpan=vec2(dot(across.xy,dy),dot(along.xy,dy));
+      vec2 footprint=(xSpan*xSpan+ySpan*ySpan)*phaseScale*phaseScale;
+      float span=sqrt(max(footprint.x,footprint.y));
+      float resolved=1.-smoothstep(.4,2.5,span);
+      float packetWidth=inversesqrt(dot(across.xy,across.xy));
+      vec2 packetPosition=vec2(dot(across.xy,p),dot(along.xy,p))-oceanTime*vec2(across.z,along.z)+vec2(across.w,along.w);
+      vec2 q=packetPosition*phaseScale,f=fract(q),w=f*f*(3.-2.*f);
+      ivec2 cell=ivec2(floor(q));
+      vec4 a=phaseCorner(cell,group),b=phaseCorner(cell+ivec2(1,0),group);
+      vec4 c=phaseCorner(cell+ivec2(0,1),group),d=phaseCorner(cell+ivec2(1),group);
+      vec4 low=mix(a,b,w.x),high=mix(c,d,w.x);
+      float amplitude=phaseFraction*packetWidth;
+      vec4 offset=amplitude*mix(low,high,w.y);
+      vec2 derivative=amplitude*6.*f*(1.-f)*phaseScale;
+      vec4 du=derivative.x*mix(b-a,d-c,w.y),dv=derivative.y*(high-low);
+      #ifdef WATER_PIXEL
+      float power=1.;
+      if(resolved<1.){
+        const vec2 setScale=vec2(.045,.32);
+        float envelope=filteredWind(setScale*packetPosition+vec2(across.w,along.w)*64.,setScale*xSpan,setScale*ySpan).x;
+        power=mix(clamp(1.+2.8*envelope,.12,1.88),1.,resolved);
+      }
+      packet.z+=blend.y*blend.y*packetMeanEnergy[group];
+      #endif
+      for(int i=0;i<4;i++){
+        int row=4*group+i;vec3 axis=profileAxes[row];
+        float phase=(dot(axis.xy,p)+offset[i])*axis.z;
+        vec2 gradient=axis.xy+resolved*(du[i]*across.xy+dv[i]*along.xy);
+        vec3 info=rowFactors(gradient,dx,dy,axis.z,(1.-resolved)*.28*packetWidth);
+        vec4 g;vec3 energy;vec2 sun;
+        if(resolved==0.){
+          vec4 farWave=farProfile(row,phase,info);
+          g=vec4(farWave.xy,0.,max(0.,farWave.z-farWave.y*farWave.y));
+          energy=vec3(0.,0.,farWave.w);sun=vec2(0.);
+        }else{
+          readProfile(row,phase,info,g,energy,sun);
+        }
+        waves+=blend.y*vec3(g.x,g.y*gradient);
+        waves.yz+=g.x*blend.x*blend.zw;
+        orbit+=blend.y*resolved*g.z*normalize(gradient);
+        #ifdef WATER_PIXEL
+        lostVariance+=blend.y*blend.y*power*g.w*profileMoment(gradient);
+        packet.xy+=blend.y*resolved*energy.xy;
+        packet.z-=blend.y*blend.y*power*(energy.z+(1.-resolved*resolved)*.5*dot(energy.xy,energy.xy));
+        relief+=blend.y*resolved*sun;
+        #endif
+      }
+    }
+    #ifdef WATER_PIXEL
+    float scale=inversesqrt(1.+blend.y*blend.y*packetRatio);
+    packet*=vec3(scale,scale,scale*scale);
+    #endif
+    #endif
+    #if PILE_DIFFRACTION && !defined(WATER_GRID_WIDTH)
+    vec2 diffractionOrbit;
+    waves+=pileDiffractionWaves(p,dx,dy,diffractionOrbit);
+    orbit+=diffractionOrbit;
+    #endif
+    return waves;
   }
 
+  vec3 swellWaves(vec2 p,vec2 dx,vec2 dy,vec4 blend,out vec2 orbit,out vec3 lostVariance,out vec2 relief,out vec3 packet){
+    return swellRange(p,dx,dy,blend,0,WAVE_COUNT,true,orbit,lostVariance,relief,packet);
+  }
   vec3 swellWaves(vec2 p,vec2 dx,vec2 dy,out vec2 orbit,out vec3 lostVariance,out float relief){
-    vec3 rises;vec4 packet;
-    vec3 wave=swellWaves(p,dx,dy,orbit,lostVariance,rises,packet);
+    vec2 rises;vec3 packet;
+    vec3 wave=swellWaves(p,dx,dy,surfaceBlend(p),orbit,lostVariance,rises,packet);
     relief=rises.x;
     return wave;
   }
-  vec3 swellWaves(vec2 p, vec2 dx, vec2 dy) {
-    vec2 orbit;vec3 lostVariance;float relief;
-    return swellWaves(p,dx,dy,orbit,lostVariance,relief);
-  }
-
-  vec2 rippleSlope(vec2 p, vec2 dx, vec2 dy) {
-    vec2 wind=vec2(.923,.385),crosswind=vec2(-wind.y,wind.x);
-    vec2 windCoordinates=vec2(dot(p,wind)*1.8,dot(p,crosswind)*4.3);
-    float roughness=.42+.70*seaNoise(windCoordinates-oceanTime*vec2(.21,.04));
-    return roughness*(waveBand(p,dx,dy,vec2(14.3,3.6),.0019,1.1).yz
-         + waveBand(p,dx,dy,vec2(19.7,11.1),.0015,3.5).yz
-         + waveBand(p,dx,dy,vec2(31.9,8.2),.0010,2.3).yz
-         + waveBand(p,dx,dy,vec2(41.2,23.8),.00075,4.7).yz
-         + waveBand(p,dx,dy,vec2(63.7,9.1),.00048,0.).yz
-         + waveBand(p,dx,dy,vec2(81.4,38.3),.00030,5.2).yz
-         + waveBand(p,dx,dy,vec2(119.1,22.7),.00019,2.9).yz);
-  }
 `;
 
-function skyDome(uniforms) {
+function skyDome(uniforms,defines) {
   const material = new T.ShaderMaterial({
     name:'PhotographicSky',
     side: T.BackSide,
     depthWrite: false,
-    uniforms,
+    uniforms,defines,
     vertexShader: /* glsl */ `
       varying vec3 direction;
       void main() {
@@ -435,13 +727,22 @@ function skyDome(uniforms) {
       }`,
     fragmentShader: /* glsl */ `
       varying vec3 direction;
-      uniform float cameraWaterline,turbidity;
+      uniform float cameraWaterline,waterLevel,skyHorizonDip;
       uniform vec3 sunDirection;
       ${skyGLSL}
+      ${subseaGLSL}
       void main() {
         vec3 ray=normalize(direction);
-        vec3 color=cameraPosition.y<=cameraWaterline ? underwaterLight(ray,cameraWaterline-cameraPosition.y,turbidity,sunDirection) : skyRadiance(ray);
-        gl_FragColor=vec4(color,1.);
+        float wet=portWetness(ray);
+        gl_FragColor=vec4(0.,0.,0.,1.);
+        if(wet>0.){
+          float depth=max(0.,cameraWaterline-cameraPosition.y),range=farPath(ray,depth);
+          gl_FragColor.rgb=wetExposure*portVolume(ray,depth,max(0.,depth-range*ray.y),range);
+        }
+        if(wet<1.){
+          vec3 sky=skyRadiance(ray,skyHorizonDip);
+          gl_FragColor.rgb=mix(sky,gl_FragColor.rgb,wet);
+        }
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
@@ -452,203 +753,174 @@ function skyDome(uniforms) {
   return dome;
 }
 
-function foamFilmTexture(windMap){
-  const canvas=document.createElement('canvas');
-  canvas.width=windMap.image.width;canvas.height=windMap.image.height;
-  const ctx=canvas.getContext('2d');
-  ctx.drawImage(windMap.image,0,0);
-  const data=ctx.getImageData(0,0,canvas.width,canvas.height).data;
-  const thresholds=[.535,.576,.629,.712];
-  for(let i=0;i<data.length;i+=4){
-    const pores=data[i+3]/255;
-    for(let j=0;j<4;j++)data[i+j]=255*T.MathUtils.smoothstep(pores,thresholds[j]-.045,thresholds[j]+.045);
-  }
-  const film=new T.DataTexture(new Uint8Array(data.buffer),canvas.width,canvas.height);
-  film.wrapS=film.wrapT=T.RepeatWrapping;
-  film.magFilter=T.LinearFilter;film.minFilter=T.LinearMipmapLinearFilter;
-  film.generateMipmaps=true;film.anisotropy=windMap.anisotropy;film.needsUpdate=true;
-  return film;
+function windFieldMap(renderer,windMap){
+  const map=new T.WebGLRenderTarget(512,512,{depthBuffer:false,generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
+  map.texture.wrapS=map.texture.wrapT=T.RepeatWrapping;
+  map.texture.anisotropy=renderer.capabilities.getMaxAnisotropy();
+  const material=new T.ShaderMaterial({uniforms:{windSeaMap:{value:windMap}},depthTest:false,depthWrite:false,
+    vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+    fragmentShader:`${waveNoiseGLSL.replace('seaHash(cell,0u)','seaHash(cell & ivec2(63),0u)')}
+      uniform sampler2D windSeaMap;
+      void main(){
+        vec2 lattice=gl_FragCoord.xy/8.;
+        vec3 n=windNoise(lattice-.211324865*(lattice.x+lattice.y));
+        vec3 wave=texelFetch(windSeaMap,ivec2(gl_FragCoord.xy),0).rgb;
+        float lip=smoothstep(.79,.925,wave.b)*smoothstep(.045,.245,.5-wave.r);
+        gl_FragColor=vec4(.5+n*vec3(.5,.125,.125),lip);
+      }`});
+  const quad=new T.Mesh(new T.PlaneGeometry(2,2),material),scene=new T.Scene();
+  quad.frustumCulled=false;scene.add(quad);
+  const previous=renderer.getRenderTarget();
+  renderer.setRenderTarget(map);renderer.render(scene,new T.Camera());renderer.setRenderTarget(previous);
+  quad.geometry.dispose();material.dispose();
+  return map;
 }
 
-const activeLipGLSL = /* glsl */ `
-      float activeLip(vec3 chop,vec3 ripple,float longCrest){
-        float shoulder=(4.3*chop.b+longCrest)*windStrength;
-        float breakers=mix(smoothstep(.91,1.71,shoulder),smoothstep(.82,1.82,shoulder+1.9*windStrength*ripple.b),.66);
-        float face=.60*chop.r+.40*ripple.r;
-        float front=-chop.r/max(.04,chop.b);
-        float roller=smoothstep(-.46,-.10,front)*(1.-smoothstep(.33,.92,front));
-        return roller*breakers*smoothstep(.40,.94,shoulder)*(1.-smoothstep(.0,.22,face));
-      }
-      const float foamLife=9.9;
-      float foamAge(float i){
-        float tail=max(0.,i-10.);
-        return i*(.13+.01*i)+.033*tail*tail;
-      }
-      float filmAtAge(vec4 cover,float fraction){
-        float t=clamp(3.*fraction,0.,3.);
-        return dot(cover,max(vec4(0.),1.-abs(vec4(0.,1.,2.,3.)-t)));
-      }
-      float parcelMass(vec4 mass,float age){
-        float layer=min(1.,age/1.1)+clamp((age-1.1)/1.925,0.,1.)+max(0.,age-3.025)/6.875;
-        return filmAtAge(mass,layer/3.);
-      }
-      vec4 foamMass(vec4 cover){
-        vec3 depth=-log(max(vec3(1./255.),1.-cover.gba)),dense=smoothstep(.48,.94,cover.gba);
-        return vec4(.30*cover.r*cover.r,depth*mix(vec3(.08),vec3(.94),dense*dense));
-      }
-      float entrainedAir(float lip){return lip*smoothstep(.18,.82,lip);}
-      float breakingAir(vec3 chop,vec3 ripple,float longCrest){
-        float air=entrainedAir(activeLip(chop,ripple,longCrest));
-        return air+(1.-air)*.19*entrainedAir(activeLip(ripple,chop,.65*longCrest));
-      }
-      float windGroupActivity(sampler2D moments,vec2 uv){
-        vec2 slopePower=textureLod(moments,uv,5.65).rg;
-        return .08+1.52*smoothstep(.037,.055,slopePower.x+slopePower.y);
-      }
-      float foamDeposit(float air,float mass,float age,float dt){
-        float front=.33*min(1.,air)*(1.-smoothstep(.10,.80,age));
-        return air*(mass+front)*exp(-.21*age)*(1.-smoothstep(7.2,foamLife,age))*(dt/.26);
-      }
-`;
-
-const windShearM=[20,16],windWarpMargin=.5*Math.hypot(...windShearM)+1;
 const windCoordinatesGLSL = /* glsl */ `
+      vec2 windUV(vec2 p){return (p+.366025404*(p.x+p.y))/64.;}
+      vec3 windGradient(vec2 p){
+        ivec2 size=textureSize(windField,0),wrap=size-1;
+        vec2 q=windUV(p)*vec2(size)-.5,f=fract(q);
+        ivec2 i=ivec2(floor(q));
+        vec3 a=mix(texelFetch(windField,i&wrap,0).rgb,texelFetch(windField,(i+ivec2(1,0))&wrap,0).rgb,f.x);
+        vec3 b=mix(texelFetch(windField,(i+ivec2(0,1))&wrap,0).rgb,texelFetch(windField,(i+ivec2(1,1))&wrap,0).rgb,f.x);
+        return (mix(a,b,f.y)-.5)*vec3(2.,8.,8.);
+      }
+      vec3 filteredWind(vec2 p,vec2 dx,vec2 dy){
+        vec2 u=windUV(dx),v=windUV(dy),size=vec2(textureSize(windField,0));
+        if(max(length(u*size),length(v*size))<=1.)return windGradient(p);
+        return (textureGrad(windField,windUV(p),u,v).rgb-.5)*vec3(2.,8.,8.);
+      }
       const mat2 crossSea=mat2(.92,.392,-.392,.92);
       const mat2 crossing=mat2(.74,-.673,.673,.74);
       const mat2 gustAxes=mat2(.8,.6,-.6,.8);
-      const vec2 rippleGain=vec2(.88,.74),crossingGain=vec2(.74,.61);
-      const vec2 shearM=vec2(${windShearM});
-      vec2 windBend(float u){
-        float i=floor(u),f=fract(u),a=noiseHash(vec2(i,3.7)),d=noiseHash(vec2(i+1.,3.7))-a;
-        return vec2(a-.5+d*f*f*(3.-2.*f),6.*d*f*(1.-f));
-      }
-      vec2 windChart(vec2 water,float t,bool inverse,out mat2 slopes){
+      const vec2 rippleGain=vec2(1.12),crossingGain=vec2(.82,.70);
+      const vec2 shearM=vec2(20.,16.);
+      vec2 windChart(vec2 water,float t,out mat2 slopes){
         vec2 q=(water-vec2(1.59,.12)*t)*gustAxes+vec2(31.,-47.)*physicalPhases[0];
-        vec2 a,b;
-        if(inverse){
-          b=windBend(q.x/51.+61.7);
-          a=windBend((q.y-shearM.y*b.x)/47.);
-        }else{
-          a=windBend(q.y/47.);
-          b=windBend((q.x+shearM.x*a.x)/51.+61.7);
-        }
-        vec2 d=shearM*vec2(a.y/47.,b.y/51.);
-        slopes=gustAxes*mat2(1.,d.x,d.y,1.+d.x*d.y)*transpose(gustAxes);
-        vec2 shift=gustAxes*(shearM*vec2(a.x,b.x));
-        return inverse?water-shift:water+shift;
+        const vec2 sizeA=vec2(112.,74.),sizeB=vec2(85.,126.);
+        vec3 a=windGradient(q/sizeA),b=windGradient((q*crossing)/sizeB+61.7);
+        mat2 bend=mat2(shearM.x*a.yz/sizeA,shearM.y*crossing*(b.yz/sizeB));
+        slopes=mat2(1.)+gustAxes*bend*transpose(gustAxes);
+        return water+gustAxes*(shearM*vec2(a.x,b.x));
       }
-      vec2 windDomain(vec2 water,float t){
-        mat2 slopes;
-        return windChart(water,t,false,slopes);
+      vec4 windGust(vec2 water,float t,vec2 dx,vec2 dy){
+        vec2 p=water-vec2(1.59,.12)*t,offset=vec2(2.7,-3.9)*physicalPhases[0];
+        const vec2 a=vec2(78.,43.),b=vec2(610.,205.),c=vec2(1720.,535.);
+        float fine=filteredWind(p*gustAxes/a+offset,dx*gustAxes/a,dy*gustAxes/a).x;
+        mat2 outer=transpose(crossSea);
+        vec3 broad=filteredWind(p*outer/c+offset-25.1,dx*outer/c,dy*outer/c);
+        vec2 bend=.85*outer*(broad.yz/c);
+        vec3 middle=filteredWind(p*crossSea/b+offset+vec2(17.3,17.3+.85*broad.x),
+          dx*crossSea/b+vec2(0.,dot(dx,bend)),dy*crossSea/b+vec2(0.,dot(dy,bend)));
+        float gain=exp2(.62*fine+1.15*middle.x+1.05*broad.x);
+        float span=max(length(dx),length(dy));
+        middle*=1.-smoothstep(.10*b.y,b.y,span);
+        broad*=1.-smoothstep(.15*c.y,c.y,span);
+        return vec4(gain,10.*middle.x+30.*broad.x,10.*(crossSea*(middle.yz/b)+middle.z*bend)+30.*outer*(broad.yz/c));
       }
-      float windExposure(vec2 water,float t){
-        vec2 p=(water-vec2(1.59,.12)*t)*gustAxes/vec2(78.,43.)+vec2(2.7,-3.9)*physicalPhases[0];
-        return 1.+1.6*(seaNoise(p)-.5);
+      const vec2 windSlopeRms=vec2(.3880,.3791);
+      vec2 windCrest(float height){
+        const float faceSlope=.4901,lipSlope=.6025;
+        float d=height-.15,r=sqrt(d*d+.068*.068);
+        return vec2(faceSlope*height+lipSlope*(d+r)-.0542,faceSlope+lipSlope*(1.+d/r));
       }
-      float lipExposure(float gust){return 1.8*smoothstep(.48,1.44,gust);}
       vec2 shortWaveEnvelope(float h,float span){
         float u=clamp((h+.05)/.38,0.,1.);
         vec2 envelope=vec2(.55+1.42*u*u*(3.-2.*u),1.42*6./.38*u*(1.-u));
         return mix(envelope,vec2(1.,0.),smoothstep(1.6,5.,span));
       }
       vec2 chopUV(vec2 warped,float t){return (warped-vec2(3.18,.18)*t)/64.;}
-      vec2 rippleUV(vec2 water,float t){return (water*crossSea-vec2(1.43,-.10)*t)/13.+.38;}
+      const vec2 rippleDrift=vec2(3.1,1.4);
+      vec2 rippleUV(vec2 water,float t,float crossHeight){return ((water+rippleDrift*crossHeight)*crossSea-vec2(1.43,-.10)*t)/13.+.38;}
       vec2 crossingUV(vec2 water,float t){return (water*crossing-vec2(2.13,.24)*t)/29.+.23;}
 `;
 
-function bakeFoamCoverage(renderer,windSeaMap,windMoments,parcels,windStrength,steepness,frequency,alongWind,hdrTargets){
-  const target=new T.WebGLRenderTarget(256,256,{format:T.RGBAFormat,type:hdrTargets?T.HalfFloatType:T.UnsignedByteType,minFilter:T.LinearMipmapLinearFilter,magFilter:T.LinearFilter,generateMipmaps:true,depthBuffer:false,stencilBuffer:false});
-  target.texture.wrapS=target.texture.wrapT=T.RepeatWrapping;
-  target.texture.colorSpace=T.NoColorSpace;
-  target.texture.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
-  const material=new T.ShaderMaterial({
-    glslVersion:T.GLSL3,
-    uniforms:{windSeaMap:{value:windSeaMap},windMoments:{value:windMoments},foamParcelMap:{value:parcels},windStrength:{value:windStrength},crestSteepness:{value:steepness},crestFrequency:{value:frequency},crestAlongWind:{value:alongWind}},
-    vertexShader:'out vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}',
-    fragmentShader:`
-      precision highp float;
-      uniform sampler2D windSeaMap,windMoments,foamParcelMap;
-      uniform float windStrength,crestSteepness,crestFrequency,crestAlongWind;
-      in vec2 vUv;
-      out vec4 outColor;
-      ${activeLipGLSL}
-      void main(){
-        vec3 coverage=vec3(0.),atCrest=textureLod(windSeaMap,vUv,0.).rgb-.5;
-        float source=0.;
-        for(int path=0;path<16;path++){
-          vec2 ripplePhase=fract((float(path)+.5)*vec2(.61803398875,.75487766625));
-          vec2 bubblePhase=fract((float(path)+.5)*vec2(.41421356237,.73205080757));
-          source+=.0625*entrainedAir(activeLip(atCrest,textureLod(windSeaMap,ripplePhase,0.).rgb-.5,0.));
-          vec3 pathFoam=vec3(0.);
-          vec4 parcels=foamMass(textureLod(foamParcelMap,bubblePhase,0.));
-          for(int i=0;i<20;i++){
-            float age=foamAge(float(i)),dt=foamAge(float(i+1))-age;
-            float drift=.12+.03*age;
-            vec2 uv=vUv+(vec2(3.18,.18)*age-vec2(drift,0.))/64.;
-            vec3 chop=textureLod(windSeaMap,uv,0.).rgb-.5;
-            vec3 ripple=textureLod(windSeaMap,ripplePhase-vec2(.92,-.392)*drift/13.+vec2(1.43,-.10)*age/13.,0.).rgb-.5;
-            float mass=parcelMass(parcels,age);
-            float group=windGroupActivity(windMoments,uv);
-            vec3 crest=crestSteepness*sin(vec3(0.,2.0943951,4.1887902)+age*crestFrequency-drift*crestAlongWind);
-            for(int j=0;j<3;j++)
-              pathFoam[j]+=foamDeposit(group*breakingAir(chop,ripple,crest[j]),mass,age,dt);
-          }
-          coverage+=(1.-exp(-pathFoam))*.0625;
-        }
-        outColor=vec4(coverage,source*windGroupActivity(windMoments,vUv));
-      }`
-  });
-  const scene=new T.Scene();
-  scene.add(new T.Mesh(new T.PlaneGeometry(2,2),material));
-  const camera=new T.OrthographicCamera(-1,1,1,-1,0,1),previous=renderer.getRenderTarget();
-  renderer.setRenderTarget(target);
-  renderer.render(scene,camera);
-  renderer.setRenderTarget(previous);
-  material.dispose();
-  scene.children[0].geometry.dispose();
-  return target;
-}
-
-const foamLightGLSL = `
-      uniform vec3 skyDiffuse;
-      uniform mat3 skyIrradiance;
-      vec3 skyOnFace(vec3 face){
-        return max(vec3(0.),skyIrradiance*face+.5*(1.-face.y)*skyDiffuse);
-      }
-      vec3 litFoam(vec3 face,float sunlight){
-        return vec3(.78,.88,.96)*(skyOnFace(face)+solarIrradiance*(.31831*max(0.,dot(face,sunDirection))*sunlight));
-      }`;
-
-function cacheWaterGrid(renderer,sea){
-  const {widthSegments,heightSegments}=sea.geometry.parameters,w=widthSegments+1,h=heightSegments+1;
-  const {position,waveCell}=sea.geometry.attributes,data=new Float32Array(w*h*4);
-  for(let i=0;i<position.count;i++){
-    data[4*i]=position.getX(i);data[4*i+1]=position.getZ(i);
-    data[4*i+2]=waveCell.getX(i);data[4*i+3]=waveCell.getY(i);
+function cacheWaterGrid(renderer,sea,margin,vertical,orbitBound,optimized){
+  const widthSegments=480,w=widthSegments+1,radii=[0,.06,.14,.25];
+  for(let i=1;i<=80;i++)radii.push(i*.4);
+  for(let r=32;r<16000;){
+    r+=(.4+.017*r)*(1+7*T.MathUtils.smoothstep(r,1200,4500));
+    radii.push(r);
   }
+  for(let r=20000;r<550000;r*=1.25)radii.push(r);
+  const h=radii.length,heightSegments=h-1,data=new Float32Array(4*w*h);
+  const angles=Array.from({length:w},(_,j)=>j*2*Math.PI/widthSegments);
+  const cos=angles.map(Math.cos),sin=angles.map(Math.sin),halfChord=Math.sin(Math.PI/widthSegments);
+  if(!optimized)sea.geometry=new T.PlaneGeometry(2,2,widthSegments,heightSegments);
+  for(let ring=0;ring<h;ring++){
+    const r=radii[ring],dr=(radii[Math.min(ring+1,h-1)]-radii[Math.max(ring-1,0)])*.5;
+    const chord=r===0?dr:2*r*halfChord;
+    for(let j=0;j<w;j++){
+      const i=ring*w+j,x=r*cos[j],z=-r*sin[j];
+      data[4*i]=x;data[4*i+1]=z;data[4*i+2]=dr;data[4*i+3]=chord;
+      if(!optimized)sea.geometry.attributes.position.setXYZ(i,x,0,z);
+    }
+  }
+  sea.material.defines.WATER_GRID_WIDTH=w;
   const cells=new T.DataTexture(data,w,h,T.RGBAFormat,T.FloatType);
   cells.needsUpdate=true;
-  const target=new T.WebGLRenderTarget(w,h,{format:T.RGBAIntegerFormat,type:T.UnsignedIntType,
+  const tiles=[],columns=24,rows=11,sector=2*Math.PI*columns/widthSegments;
+  const bounds=new T.Box3();
+  if(optimized){
+    const tileGrid=new T.InstancedBufferGeometry().copy(new T.PlaneGeometry(1,1,columns,rows));
+    for(let row=0;row<heightSegments;row+=rows){
+      const last=Math.min(row+rows,heightSegments),outer=data[4*w*last],inner=data[4*w*row]*Math.cos(.5*sector);
+      const middle=.5*(outer+inner),radial=.5*(outer-inner),tangent=outer*Math.sin(.5*sector);
+      for(let col=0;col<widthSegments;col+=columns){
+        const angle=2*Math.PI*col/widthSegments+.5*sector,c=Math.cos(angle),s=Math.sin(angle);
+        tiles.push({row,col,last,inner,outer,x:middle*c,z:-middle*s,dx:Math.abs(c)*radial+Math.abs(s)*tangent+margin,
+          dz:Math.abs(s)*radial+Math.abs(c)*tangent+margin});
+      }
+    }
+    tileGrid.setAttribute('tileStart',new T.InstancedBufferAttribute(new Float32Array(2*tiles.length),2).setUsage(T.DynamicDrawUsage));
+    sea.geometry=tileGrid;
+    Object.assign(sea.material.defines,{WATER_TILE_WIDTH:columns+1,WATER_LAST_RING:heightSegments});
+    sea.material.uniforms.waterCells={value:cells};
+  }
+  const target=new T.WebGLRenderTarget(w,h,{format:T.RGBAIntegerFormat,type:T.UnsignedIntType,count:optimized?2:1,
     minFilter:T.NearestFilter,magFilter:T.NearestFilter,depthBuffer:false});
-  const center={value:new T.Vector4()};
+  target.scissorTest=true;
+  const frustum=new T.Frustum(),projection=new T.Matrix4();
+  const center={value:new T.Vector4()},focal={value:new T.Vector2()};
   const material=new T.ShaderMaterial({glslVersion:T.GLSL3,defines:sea.material.defines,
-    uniforms:{...sea.material.uniforms,cells:{value:cells},center},depthTest:false,depthWrite:false,
+    uniforms:{...sea.material.uniforms,cells:{value:cells},center,focal,gridMargin:{value:margin}},depthTest:false,depthWrite:false,
     vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
     fragmentShader:`
+      #ifdef WATER_TILE_WIDTH
+      #define GRID_OPTICS
+      #define WATER_PIXEL
+      layout(location=1) out highp uvec4 longWaves;
+      #endif
+      ${earthCurveGLSL}
       ${wavesGLSL}
       ${hullWavesGLSL}
+      uniform sampler2D windField;
       ${windCoordinatesGLSL}
       uniform sampler2D windMoments;
       uniform vec2 windDirection,windRms,surfaceCurrent;
       uniform sampler2D cells;
       uniform vec4 center;
+      uniform vec4 portSurface;
+      uniform vec2 focal;
+      uniform float waterLevel,lensNear,gridMargin;
       layout(location=0) out highp uvec4 grid;
       void main(){
         vec4 cell=texelFetch(cells,ivec2(gl_FragCoord.xy),0);
         vec2 p=center.xy+cell.xy,radial=dot(cell.xy,cell.xy)>0.?normalize(cell.xy):vec2(1.,0.);
+        vec3 eye=(viewMatrix*vec4(p.x,waterLevel-earthDrop(p-center.zw),p.y,1.)).xyz;
+        float margin=gridMargin+2.*max(cell.z,cell.w);
+        if(any(greaterThan(abs(eye.xy)*focal,-eye.zz+margin*sqrt(1.+focal*focal)))){
+          grid=uvec4(0);
+          #ifdef GRID_OPTICS
+          longWaves=uvec4(0);
+          #endif
+          return;
+        }
         vec2 dx=1.15*cell.z*radial,dy=1.15*cell.w*vec2(-radial.y,radial.x);
-        vec2 orbit;vec3 lost;float relief;
-        float height=swellWaves(p,dx,dy,orbit,lost,relief).x+hullWaves(p,dx,dy).x;
+        vec2 orbit,relief;vec3 lost,packet;vec4 blend=surfaceBlend(p);
+        vec3 swell=swellWaves(p,dx,dy,blend,orbit,lost,relief,packet)+hullWaves(p,dx,dy);
+        float height=swell.x;
         vec3 scatter=vec3(0.);
         #if PILE_DIFFRACTION
         vec2 scatteredOrbit;
@@ -657,214 +929,92 @@ function cacheWaterGrid(renderer,sea){
         #endif
         float wall=length(p-pileCenters[0])-pileRadius;
         float cellWidth=max(cell.z,cell.w);
+        #ifdef GRID_OPTICS
+        longWaves=uvec4(0);
+        if(cellWidth<1.28){
+          vec2 displacement,sun;vec3 variance,group;
+          vec2 slope=swellRange(p,vec2(0.),vec2(0.),blend,0,CONTACT_BANDS,true,displacement,variance,sun,group).yz;
+          longWaves=uvec4(packHalf2x16(slope),packHalf2x16(sun),packHalf2x16(group.xy),
+            packHalf2x16(vec2(group.z,1.-smoothstep(.55,1.05,cellWidth))));
+        }
+        #endif
         float weight=smoothstep(0.,.25*pileRadius,wall)*(1.-smoothstep(2.,5.,cellWidth));
         if(weight>0.){
           mat2 axes=mat2(windDirection,vec2(-windDirection.y,windDirection.x));
           vec2 water=(p-(1.-smoothstep(128.,240.,distance(p,center.zw)))*orbit-surfaceCurrent*oceanTime)*axes;
-          vec2 chart=windDomain(water,oceanTime);
+          vec4 gust=windGust(water,oceanTime,dx*axes,dy*axes);
+          mat2 slopes;
+          vec2 chart=windChart(water,oceanTime,slopes)+vec2(gust.y,0.);
           float span=1.5*cellWidth*float(textureSize(windMoments,0).x);
-          float h=textureLod(windMoments,chopUV(chart,oceanTime),log2(span/64.)).a;
-          float crossH=textureLod(windMoments,crossingUV(chart,oceanTime),log2(span/29.)).a*29./64.;
-          float ripple=textureLod(windMoments,rippleUV(chart,oceanTime),log2(span/13.)).a*13./64.;
-          vec2 gain=.5*sqrt(.84)*windRms/vec2(.2034,.1793);
-          float hullDistance=distance(p,.5*(boatWakes[0].xy+boatWakes[1].xy));
+          vec2 uv=chopUV(chart,oceanTime);
+          float lod=log2(span/64.),h=textureLod(windMoments,uv,lod).a;
+          float crossH=textureLod(windMoments,crossingUV(chart,oceanTime),log2(span/29.)).a;
+          float ripple=textureLod(windMoments,rippleUV(chart,oceanTime,crossH),log2(span/13.)).a*13./64.;
+          vec2 gain=.5*sqrt(.84)*shortWaveRms(windRms,blend)/windSlopeRms;
+          float hullDistance=distance(p,waterHull);
           weight*=smoothstep(6.*vesselScale,10.*vesselScale,hullDistance);
-          vec2 shortHeight=crossingGain*crossH+rippleGain*ripple;
-          height+=weight*sqrt(mix(1.,windExposure(water,oceanTime),.45))*dot(gain,vec2(.62,.51)*h+shortWaveEnvelope(h,cellWidth).x*shortHeight);
+          vec2 shortHeight=crossingGain*(29./64.)*crossH+rippleGain*ripple;
+          float bandGain=dot(gain,vec2(.62,.51));
+          float windHeight=h+shortWaveEnvelope(h,cellWidth).x*dot(gain,shortHeight)/bandGain;
+          height+=weight*sqrt(mix(1.,gust.x,.45))*bandGain*windCrest(windHeight).x;
+        }
+        if(portSurface.w>0.){
+          vec2 offset=p-center.zw;
+          float local=portSurface.w*(1.-smoothstep(2.*lensNear,6.*lensNear,length(offset)));
+          height=mix(height,portSurface.z+dot(portSurface.xy,offset),local);
         }
         grid=uvec4(floatBitsToUint(height),packHalf2x16(orbit),packHalf2x16(scatter.yz),floatBitsToUint(scatter.x));
       }`});
-  const scene=new T.Scene(),camera=new T.Camera(),quad=new T.Mesh(new T.PlaneGeometry(2,2),material);
+  const scene=new T.Scene(),quad=new T.Mesh(new T.PlaneGeometry(2,2),material);
   quad.frustumCulled=false;scene.add(quad);
+  const previousTarget=renderer.getRenderTarget();
+  renderer.setRenderTarget(target);renderer.compile(scene,new T.Camera());renderer.setRenderTarget(previousTarget);
   sea.material.uniforms.waterGrid={value:target.texture};
-  return camera=>{
+  if(optimized)sea.material.uniforms.opticalGrid={value:target.textures[1]};
+  return (camera,range)=>{
     center.value.set(sea.position.x,sea.position.z,camera.position.x,camera.position.z);
+    focal.value.set(camera.projectionMatrix.elements[0],camera.projectionMatrix.elements[5]);
+    frustum.setFromProjectionMatrix(projection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
+    let minRadius=0,ring=0;
+    for(const plane of frustum.planes){
+      const gap=-plane.distanceToPoint(sea.position)-margin;
+      if(gap>0&&plane.normal.y>=0)minRadius=Math.max(minRadius,gap/Math.hypot(plane.normal.x,plane.normal.z));
+    }
+    while(ring<heightSegments && data[4*w*(ring+1)]<minRadius)ring++;
+    let last=heightSegments,left=0,right=widthSegments;
+    if(range<Infinity){
+      const reach=(range+margin+Math.hypot(sea.position.x-camera.position.x,sea.position.z-camera.position.z))/Math.cos(.5*sector);
+      while(last>ring&&data[4*w*(last-1)]>reach)last--;
+      if(ring>=last)return false;
+    }
+    if(optimized){
+      let n=0;const limit=last,offset=margin+Math.hypot(sea.position.x-camera.position.x,sea.position.z-camera.position.z),inset=margin-orbitBound;
+      let first=heightSegments;last=0;left=widthSegments;right=0;
+      const starts=sea.geometry.attributes.tileStart;
+      for(const tile of tiles){
+        if(tile.last<=ring||tile.row>=limit)continue;
+        const x=sea.position.x+tile.x,z=sea.position.z+tile.z;
+        bounds.min.set(x-tile.dx,sea.position.y-vertical-(tile.outer+offset)**2/(2*effectiveEarthRadius),z-tile.dz);
+        bounds.max.set(x+tile.dx,sea.position.y+vertical-Math.max(0,tile.inner-offset)**2/(2*effectiveEarthRadius),z+tile.dz);
+        if(!frustum.intersectsBox(bounds))continue;
+        first=Math.min(first,tile.row);last=Math.max(last,tile.last);
+        left=Math.min(left,tile.col);right=Math.max(right,tile.col+columns);
+        bounds.min.x+=inset;bounds.min.z+=inset;bounds.max.x-=inset;bounds.max.z-=inset;
+        if(frustum.intersectsBox(bounds))starts.setXY(n++,tile.col,tile.row);
+      }
+      sea.geometry.instanceCount=n;
+      if(first>last)return false;
+      if(n){starts.addUpdateRange(0,2*n);starts.needsUpdate=true;}
+      ring=Math.max(ring,first);
+    }else sea.geometry.setDrawRange(6*widthSegments*ring,6*widthSegments*(last-ring));
+    target.scissor.set(left,ring,right-left+1,last-ring+1);
     const previous=renderer.getRenderTarget();
     renderer.setRenderTarget(target);renderer.render(scene,camera);renderer.setRenderTarget(previous);
+    return true;
   };
 }
 
-function crestSpill(segments,sea,defines,bounds){
-  const {widthSegments,heightSegments}=sea.geometry.parameters;
-  const rings=Float32Array.from({length:heightSegments+1},(_,i)=>sea.geometry.attributes.position.getX(i*(widthSegments+1)));
-  const gridRings=new T.DataTexture(rings,heightSegments+1,1,T.RedFormat,T.FloatType);
-  gridRings.needsUpdate=true;
-  const geometry=new T.InstancedBufferGeometry().copy(new T.PlaneGeometry(1,1,2,8));
-  const blocks=Array.from({length:16},()=>[]);
-  for(let i=0;i<segments.length;i+=6){
-    const block=(segments[i]>>>14)+4*(segments[i+1]>>>14);
-    blocks[block].push(...segments.subarray(i,i+6));
-  }
-  const counts=blocks.map(block=>block.length/6),stride=Math.max(...counts),packed=new Uint16Array(16*stride*6);
-  blocks.forEach((block,i)=>packed.set(block,i*stride*6));
-  const crestEdges=new T.DataTexture(packed,3,16*stride,T.RGIntegerFormat,T.UnsignedShortType);
-  crestEdges.needsUpdate=true;
-  const maxBlocks=(Math.ceil(2*(128+windWarpMargin)/16)+1)**2;
-  const visibleBlocks=new T.InstancedBufferAttribute(new Float32Array(4*maxBlocks),4,false,stride);
-  geometry.setAttribute('crestBlock',visibleBlocks.setUsage(T.DynamicDrawUsage));
-  const focalPixels={value:0},crestRange={value:0};
-  const material=new T.ShaderMaterial({uniforms:{...sea.material.uniforms,gridRings:{value:gridRings},crestEdges:{value:crestEdges},focalPixels,crestRange},defines:{...defines,BREAKER_BODY:1},lights:true,side:T.DoubleSide,forceSinglePass:true,
-    vertexShader:`
-      #include <common>
-      #include <shadowmap_pars_vertex>
-      ${wavesGLSL}
-      uniform sampler2D windSeaMap;
-      uniform float windStrength,waterLevel;
-      uniform vec2 windDirection,surfaceCurrent;
-      ${windCoordinatesGLSL}
-      ${activeLipGLSL}
-      uniform highp usampler2D crestEdges;
-      uniform sampler2D foamParcelMap;
-      varying vec3 surfacePosition;
-      varying vec4 breakerProfile;
-      uniform sampler2D gridRings;
-      attribute vec4 crestBlock;
-      uniform float focalPixels,crestRange,windCrestHeight;
-      uniform highp usampler2D waterGrid;
-      vec3 meshSurface(vec2 world){
-        vec2 local=world-modelMatrix[3].xz;
-        const float stepAngle=6.28318530718/${widthSegments}.;
-        float sector=floor(atan(-local.y,local.x)/stepAngle),angle=sector*stepAngle;
-        int spoke=(int(sector)+${widthSegments})%${widthSegments};
-        vec2 u=vec2(cos(angle),-sin(angle)),v=vec2(cos(angle+stepAngle),-sin(angle+stepAngle));
-        vec2 ds=vec2(-v.y,v.x)/sin(stepAngle),dt=vec2(u.y,-u.x)/sin(stepAngle);
-        float s=dot(local,ds),t=dot(local,dt);
-        float radius=s+t;
-        int lo=0,hi=${heightSegments};
-        for(int i=0;i<${Math.ceil(Math.log2(heightSegments))};i++){
-          int j=(lo+hi)/2;
-          if(texelFetch(gridRings,ivec2(j,0),0).r<=radius)lo=j;else hi=j;
-        }
-        float inner=texelFetch(gridRings,ivec2(lo,0),0).r,outer=texelFetch(gridRings,ivec2(lo+1,0),0).r;
-        float f=(radius-inner)/(outer-inner);
-        float b=uintBitsToFloat(texelFetch(waterGrid,ivec2(spoke,lo+1),0).r);
-        float d=uintBitsToFloat(texelFetch(waterGrid,ivec2(spoke+1,lo),0).r);
-        vec2 df=(ds+dt)/(outer-inner);
-        if(t<(1.-f)*inner && inner>0.){
-          float w=t/inner,a=uintBitsToFloat(texelFetch(waterGrid,ivec2(spoke,lo),0).r);
-          return vec3((1.-f-w)*a+f*b+w*d,(b-a)*df+(d-a)*dt/inner);
-        }
-        float w=s/outer,c=uintBitsToFloat(texelFetch(waterGrid,ivec2(spoke+1,lo+1),0).r);
-        return vec3(w*b+(f-w)*c+(1.-f)*d,(c-d)*df+(b-c)*ds/outer);
-      }
-      const mat3x2 profiles[9]=mat3x2[9](
-        mat3x2(-3.6,0.,-3.6,0.,-3.6,0.),mat3x2(-2.18,.16,-2.04,.19,-2.,.13),
-        mat3x2(-1.12,.48,-.98,.62,-.95,.40),mat3x2(-.36,.84,-.16,.98,-.18,.64),
-        mat3x2(.02,.96,.43,1.17,.55,.63),mat3x2(.24,.78,.96,.96,1.12,.32),
-        mat3x2(.42,.49,.47,.74,.91,.19),mat3x2(.75,.19,.63,.19,1.42,.10),
-        mat3x2(1.45,0.,1.45,0.,2.0,0.));
-      vec2 section(int row,vec3 weights,float thickness){
-        vec2 p=profiles[row]*weights;
-        if(row==6)p.y-=thickness;
-        return p;
-      }
-      void main(){
-        mat2 axes=mat2(windDirection,vec2(-windDirection.y,windDirection.x));
-        int localEdge=gl_InstanceID%${stride};
-        if(localEdge>=int(crestBlock.w)){gl_Position=vec4(2.,2.,2.,1.);return;}
-        int segment=int(crestBlock.z)+localEdge;
-        vec2 a=vec2(texelFetch(crestEdges,ivec2(0,segment),0).rg)/1024.;
-        vec2 b=vec2(texelFetch(crestEdges,ivec2(1,segment),0).rg)/1024.;
-        vec2 edge=mod(b-a+32.,64.)-32.;
-        vec2 scroll=vec2(3.18,.18)*oceanTime;
-        vec2 eye=(cameraPosition.xz-surfaceCurrent*oceanTime)*axes;
-        vec2 mid=a+.5*edge+scroll;
-        vec2 tile=crestBlock.xy;
-        vec2 offset=axes*(mid+tile-eye);
-        vec3 view=mat3(viewMatrix)*vec3(offset.x,waterLevel-cameraPosition.y,offset.y);
-        vec2 focal=vec2(projectionMatrix[0][0],projectionMatrix[1][1]);
-        if(length(offset)>crestRange+${windWarpMargin} || any(greaterThan(abs(view.xy)*focal,-view.zz+${bounds}*sqrt(1.+focal*focal)))){
-          gl_Position=vec4(2.,2.,2.,1.);return;
-        }
-        vec2 target=a+uv.x*edge+scroll+tile;
-        mat2 slopes;
-        vec2 water=windChart(target,oceanTime,true,slopes);
-        vec2 forward=axes*normalize(slopes[0]);
-        float distanceToEye=length(water-eye);
-        vec2 chart=axes*water+surfaceCurrent*oceanTime,orbit;vec3 lost;
-        float relief;
-        swellWaves(chart,vec2(0.),vec2(0.),orbit,lost,relief);
-        vec2 p=chart+orbit;
-        vec4 band=physicalBands[PEAK_BAND];
-        float phase=dot(band.xy,p)-band.z*oceanTime+physicalPhases[PEAK_BAND];
-        float longCrest=band.w*length(band.xy)*sin(phase);
-        vec3 chop=textureLod(windSeaMap,(a+uv.x*edge)/64.,0.).rgb-.5;
-        vec3 ripple=textureLod(windSeaMap,rippleUV(target,oceanTime),3.).rgb-.5;
-        vec2 endWeight=vec2(texelFetch(crestEdges,ivec2(2,segment),0).rg)/65535.;
-        float lip=activeLip(chop,ripple,longCrest);
-        const float delay=.32;
-        vec2 oldTarget=target-vec2(3.18,.18)*delay;
-        vec3 oldRipple=textureLod(windSeaMap,rippleUV(oldTarget,oceanTime-delay),3.).rgb-.5;
-        vec2 earlier=windChart(oldTarget,oceanTime-delay,true,slopes);
-        float oldPhase=phase+delay*band.z+dot(band.xy,axes*(earlier-water)-surfaceCurrent*delay);
-        float oldCrest=band.w*length(band.xy)*sin(oldPhase);
-        float previous=activeLip(chop,oldRipple,oldCrest);
-        float strength=min(1.,max(lip,.68*previous)*lipExposure(windExposure(water,oceanTime)))*mix(endWeight.x,endWeight.y,uv.x);
-        float support=clamp(.54*windCrestHeight+relief,.16*windCrestHeight,windCrestHeight);
-        strength*=1.-smoothstep(.83*crestRange,crestRange,distanceToEye);
-        strength*=smoothstep(.16,.8,focalPixels*support*strength/max(1.,-view.z));
-        float height=support*strength,width=windCrestHeight*sqrt(strength);
-        float roll=smoothstep(.07,.63,entrainedAir(previous))*smoothstep(.18,.65,support/max(.001,windCrestHeight));
-        vec2 shear=textureLod(windSeaMap,water/15.7+.29,3.).rg-.5;
-        float plume=textureLod(foamParcelMap,(water+1.6*shear)/3.25,3.).r;
-        float crash=roll*smoothstep(.03,.57,previous-lip+.69*(.44-plume));
-        vec3 stages=vec3(1.-roll,roll-crash,crash);
-        float load=smoothstep(.12,.83,.39*(lip+previous)+.57*plume+.24*ripple.b);
-        float thickness=stages.y*(.01+.36*load);
-        height*=mix(.78,1.+.43*plume-.21*crash,roll);
-        width*=1.+.35*(1.-roll)+.25*stages.y*(plume-.38);
-        int row=int(uv.y*8.+.5);
-        vec2 shape=section(row,stages,thickness);
-        vec2 tangent=section(min(8,row+1),stages,thickness)-section(max(0,row-1),stages,thickness);
-        if(row==0 || row==8)tangent=vec2(1.,0.);
-        tangent*=vec2(width,height)+1.e-6;
-        p+=forward*width*shape.x;
-        vec3 base=meshSurface(p);
-        surfacePosition=vec3(p.x,waterLevel+base.x+height*shape.y-.004,p.y);
-        float aeration=smoothstep(.21,.53,uv.y)*(1.-.48*smoothstep(.76,1.,uv.y))
-          *entrainedAir(.34*lip+.66*previous)*(.82+1.36*load);
-        tangent.y+=dot(base.yz,forward)*tangent.x;
-        breakerProfile=vec4(normalize(tangent),aeration,uv.y);
-        vec4 worldPosition=vec4(surfacePosition,1.);
-        vec2 gradient=-(base.yz-forward*dot(base.yz,forward))*tangent.x-forward*tangent.y;
-        vec3 transformedNormal=mat3(viewMatrix)*normalize(vec3(gradient.x,tangent.x,gradient.y));
-        #include <shadowmap_vertex>
-        gl_Position=projectionMatrix*viewMatrix*worldPosition;
-      }`,
-    fragmentShader:sea.material.fragmentShader});
-  const mesh=new T.Mesh(geometry,material);
-  mesh.frustumCulled=false;mesh.receiveShadow=true;mesh.layers.set(2);mesh.renderOrder=3;
-  const frustum=new T.Frustum(),projection=new T.Matrix4();
-  const blockSphere=new T.Sphere(new T.Vector3(),Math.SQRT1_2*16+Number(bounds));
-  mesh.selectBlocks=(camera,height)=>{
-    const {oceanTime,windDirection,surfaceCurrent,waterLevel}=material.uniforms;
-    const w=windDirection.value,t=oceanTime.value;
-    const driftX=(surfaceCurrent.value.x+3.18*w.x-.18*w.y)*t;
-    const driftZ=(surfaceCurrent.value.y+3.18*w.y+.18*w.x)*t;
-    const x=camera.position.x-driftX,z=camera.position.z-driftZ;
-    const u=x*w.x+z*w.y,v=-x*w.y+z*w.x;
-    focalPixels.value=.5*height*camera.projectionMatrix.elements[5];
-    crestRange.value=Math.min(128,material.uniforms.windCrestHeight.value*focalPixels.value/.55);
-    const range=crestRange.value+windWarpMargin;
-    frustum.setFromProjectionMatrix(projection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
-    let count=0;
-    for(let j=Math.floor((v-range)/16);j<=Math.floor((v+range)/16);j++){
-      for(let i=Math.floor((u-range)/16);i<=Math.floor((u+range)/16);i++){
-        const a=(i+.5)*16,b=(j+.5)*16,du=Math.max(0,Math.abs(a-u)-8),dv=Math.max(0,Math.abs(b-v)-8);
-        if(du*du+dv*dv>range*range)continue;
-        blockSphere.center.set(driftX+w.x*a-w.y*b,waterLevel.value,driftZ+w.y*a+w.x*b);
-        if(!frustum.intersectsSphere(blockSphere))continue;
-        const block=(i&3)+4*(j&3);
-        visibleBlocks.setXYZW(count++,Math.floor(i/4)*64,Math.floor(j/4)*64,block*stride,counts[block]);
-      }
-    }
-    visibleBlocks.needsUpdate=true;
-    geometry.instanceCount=count*stride;
-  };
-  return mesh;
-}
-
-function capillaryGlints(){
+function capillaryGlints(anisotropy){
   const size=512,data=new Uint16Array(size*size*4),rates=[1/32,1/8,1/2,2];
   let state=4100;
   function arrival(){
@@ -881,19 +1031,27 @@ function capillaryGlints(){
   const map=new T.DataTexture(data,size,size,T.RGBAFormat,T.HalfFloatType);
   map.wrapS=map.wrapT=T.RepeatWrapping;
   map.minFilter=T.LinearMipmapLinearFilter;map.magFilter=T.LinearFilter;
-  map.generateMipmaps=true;map.anisotropy=8;map.needsUpdate=true;
+  map.generateMipmaps=true;map.anisotropy=anisotropy;map.needsUpdate=true;
   return map;
 }
 
-function visibleSlopeTable(){
-  const size=128,steps=256,rgba=new Uint16Array(4*size),mass=new Float64Array(steps);
-  for(let i=0;i<size;i++){
-    const q=2*i/(size-1)-1,t=q/Math.max(1.e-4,1-Math.abs(q)),edge=Math.min(0,t);
-    const low=t<0?0:Math.max(-t,-9),span=t<0?16:9-low;
+function visibleSlopeTable(windMoments){
+  const size=128,width=size+32,steps=256,rgba=new Uint16Array(8*width),mass=new Float64Array(steps);
+  const faceSigma=.616,crestSigma=1.98,faceShare=.825;
+  const facePrecision=1/faceSigma**2,crestPrecision=1/crestSigma**2;
+  for(let i=0;i<2*size;i++){
+    const mixed=i>=size,tail=mixed?crestSigma:1;
+    const q=2*(i%size)/(size-1)-1,t=q/Math.max(1.e-4,1-Math.abs(q)),edge=Math.min(0,t);
+    const low=t<0?0:Math.max(-t,-9*tail),span=t<0?16*tail*tail:9*tail-low;
+    const faceWeight=faceShare/faceSigma*Math.exp(-.5*edge*edge*(facePrecision-crestPrecision));
     let total=0;
     for(let j=0;j<steps;j++){
       const u=low+(j+.5)*span/steps,x=u/(1-edge);
-      mass[j]=t<0?x*Math.exp(edge*x-.5*x*x):(x+t)*Math.exp(-.5*x*x);
+      const exponent=edge*x-.5*x*x;
+      const density=mixed
+        ?faceWeight*Math.exp(exponent*facePrecision)+(1-faceShare)/crestSigma*Math.exp(exponent*crestPrecision)
+        :Math.exp(exponent);
+      mass[j]=(t<0?x:x+t)*density;
       total+=mass[j];
     }
     let cdf=0;
@@ -904,14 +1062,39 @@ function visibleSlopeTable(){
       moments[2]+=2*(w-first)*u;moments[3]+=2*(w-first)*u*u;cdf+=w;
     }
     for(const j of [0,2])moments[j+1]=Math.sqrt(moments[j+1]-moments[j]**2);
-    rgba.set(moments.map(T.DataUtils.toHalfFloat),4*i);
+    rgba.set(moments.map(T.DataUtils.toHalfFloat),4*(i%size+(mixed?width:0)));
   }
-  const table=new T.DataTexture(rgba,size,1,T.RGBAFormat,T.HalfFloatType);
+  const mip=windMoments.mipmaps[2],n=mip.width;
+  const height=(x,y)=>T.DataUtils.fromHalfFloat(mip.data[4*((y&(n-1))*n+(x&(n-1)))+3]);
+  for(let cell=0;cell<32;cell++){
+    const x0=cell%8*n/8,y0=Math.floor(cell/8)*n/4;
+    let peak=-Infinity,px,py;
+    for(let y=y0;y<y0+n/4;y++)for(let x=x0;x<x0+n/8;x++){
+      const h=height(x,y);
+      if(h<=peak||h<Math.max(height(x-1,y),height(x+1,y),height(x,y-1),height(x,y+1),
+        height(x-1,y-1),height(x+1,y-1),height(x-1,y+1),height(x+1,y+1)))continue;
+      peak=h;px=x;py=y;
+    }
+    const xx=2*peak-height(px-1,py)-height(px+1,py),yy=2*peak-height(px,py-1)-height(px,py+1);
+    const xy=.25*(height(px+1,py-1)+height(px-1,py+1)-height(px-1,py-1)-height(px+1,py+1));
+    const gap=Math.hypot(xx-yy,2*xy),angle=.5*Math.atan2(2*xy,xx-yy)+Math.PI/2;
+    const length=T.MathUtils.clamp((64/n)*Math.sqrt(.45*peak/Math.max(.012,.5*(xx+yy-gap))),.55,2.1);
+    const breadth=T.MathUtils.clamp((64/n)*Math.sqrt(.25*peak/Math.max(.018,.5*(xx+yy+gap))),.2,.75);
+    const at=4*(size+cell);
+    rgba.set([(px+.5)/n,(py+.5)/n,length*Math.cos(angle),length*Math.sin(angle)].map(T.DataUtils.toHalfFloat),at);
+    rgba.set([peak,breadth].map(T.DataUtils.toHalfFloat),at+4*width);
+  }
+  const table=new T.DataTexture(rgba,width,2,T.RGBAFormat,T.HalfFloatType);
   table.magFilter=table.minFilter=T.LinearFilter;table.needsUpdate=true;
   return table;
 }
 
 function waterSurface(uniforms, reflection, submerged, piles, options, waveDefines) {
+  const sunSamples=options.quality==='reference'?64:16;
+  const disc=Array.from({length:sunSamples},(_,i)=>{
+    const r=Math.sqrt((i+.5)/sunSamples),a=2.39996323*i;
+    return 'vec2('+[r*Math.cos(a),r*Math.sin(a)].map(x=>x.toFixed(6)).join(',')+')';
+  }).join(',');
   const material = new T.ShaderMaterial({
     name:'OceanSurface',
     defines:waveDefines,
@@ -922,86 +1105,86 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
       ...T.UniformsUtils.clone(T.UniformsLib.lights),
       ...uniforms,
       reflectionMap: {value: reflection.texture},
-      capillaryCounts:{value:options.fullScale?capillaryGlints():null},
-      visibleSlopes: {value:options.fullScale?visibleSlopeTable():null},
+      reflectionDepth: {value: reflection.depthTexture},
+      sampleCounts:{value:new T.Vector2(sunSamples,2)},
+      capillaryCounts:{value:capillaryGlints(uniforms.windField.value.anisotropy)},
       reflectionMatrix: {value: new T.Matrix4()},
       submergedColor: {value: submerged.texture},
       submergedDepth: {value: submerged.depthTexture},
+      boundaryColor:{value:null},boundaryDepth:{value:null},boundaryOrigin:{value:new T.Vector4(0,0,0,0)},
+      boundaryRects:{value:Array.from({length:6},()=>new T.Vector4())},
+      boundaryClip:{value:Array.from({length:6},()=>new T.Vector2())},
+      wetMin:{value:new T.Vector4()},wetMax:{value:new T.Vector3()},
       waterProjection: {value: new T.Matrix4()},
       inverseWaterProjection: {value: new T.Matrix4()},
+      vesselLow:{value:options.vesselBounds.min},vesselHigh:{value:options.vesselBounds.max},
       pileCenters: {value: piles.map(([x,z]) => new T.Vector2(x,z))},
       boatWakes: {value: [new T.Vector4(),new T.Vector4()]},
-      vesselScale:{value:options.vesselScale??1},
-      wakeBounds:{value:new T.Vector4()},wakeLength:{value:0},
-      wakeTrail:{value:Array.from({length:13},()=>new T.Vector4())},
-      wakeDrive:{value:Array.from({length:13},()=>new T.Vector2())},
-      pileRadius: {value: options.pileRadiusM||.68},
+      vesselScale:{value:options.vesselScale},
+      pileRadius: {value: options.pileRadiusM},
       refractionEnabled: {value: 1},
     },
     vertexShader: /* glsl */ `
-      attribute vec2 waveCell;
+      ${earthCurveGLSL}
       varying vec3 surfacePosition;
       varying vec2 gridPoint;
+      uniform vec2 waterPile;
+      varying float siteDistance;
       #include <common>
       #include <shadowmap_pars_vertex>
-      #ifdef WATER_GRID_WIDTH
       uniform highp usampler2D waterGrid;
+      #ifdef WATER_TILE_WIDTH
+      attribute vec2 tileStart;
+      uniform sampler2D waterCells;
+      uniform highp usampler2D opticalGrid;
+      varying vec4 longSlopeSun,longGroup;
+      #endif
       varying vec3 meshScatter;
       varying vec2 meshOrbit;
-      #else
-      ${wavesGLSL}
-      ${hullWavesGLSL}
-      #endif
       void main() {
+        #ifdef WATER_TILE_WIDTH
+        ivec2 ij=ivec2(tileStart)+ivec2(gl_VertexID%WATER_TILE_WIDTH,gl_VertexID/WATER_TILE_WIDTH);
+        ij.y=min(ij.y,WATER_LAST_RING);
+        vec2 point=texelFetch(waterCells,ij,0).xy;
+        uvec4 optics=texelFetch(opticalGrid,ij,0);
+        longSlopeSun=vec4(unpackHalf2x16(optics.x),unpackHalf2x16(optics.y));
+        longGroup=vec4(unpackHalf2x16(optics.z),unpackHalf2x16(optics.w));
+        vec4 worldPosition=modelMatrix*vec4(point.x,0.,point.y,1.);
+        #else
+        ivec2 ij=ivec2(gl_VertexID%WATER_GRID_WIDTH,gl_VertexID/WATER_GRID_WIDTH);
         vec4 worldPosition = modelMatrix*vec4(position,1.);
+        #endif
         float horizontalRange = length(worldPosition.xz-cameraPosition.xz);
         gridPoint=worldPosition.xz;
-        #ifdef WATER_GRID_WIDTH
-        uvec4 grid=texelFetch(waterGrid,ivec2(gl_VertexID%WATER_GRID_WIDTH,gl_VertexID/WATER_GRID_WIDTH),0);
+        uvec4 grid=texelFetch(waterGrid,ij,0);
         meshOrbit=unpackHalf2x16(grid.g);
         meshScatter=vec3(uintBitsToFloat(grid.a),unpackHalf2x16(grid.b));
         worldPosition.y+=uintBitsToFloat(grid.r);
         worldPosition.xz+=smoothstep(128.,240.,horizontalRange)*meshOrbit;
-        #else
-        vec2 wavePoint = waveDomain(gridPoint);
-        vec2 dx = vec2(1.15*waveCell.x,0.);
-        vec2 dy = vec2(0.,1.15*waveCell.y);
-        if(physicalWaveSpectrum && dot(position.xz,position.xz)>0.){
-          vec2 radial=normalize(position.xz);
-          dx=1.15*waveCell.x*radial;
-          dy=1.15*waveCell.y*vec2(-radial.y,radial.x);
-        }
-        vec2 orbit;vec3 lost;float relief;
-        float localWaves=swellWaves(wavePoint,dx,dy,orbit,lost,relief).x;
-        if(physicalWaveSpectrum){
-          localWaves+=hullWaves(wavePoint,dx,dy).x;
-          worldPosition.xz+=smoothstep(128.,240.,horizontalRange)*orbit;
-        }
-        worldPosition.y += physicalWaveSpectrum ? localWaves : localWaves*(1.-smoothstep(7.,26.,horizontalRange));
-        #endif
         surfacePosition = worldPosition.xyz;
+        siteDistance=distance(surfacePosition.xz,waterPile);
         vec3 transformedNormal = normalize(mat3(viewMatrix)*vec3(0.,1.,0.));
         #include <shadowmap_vertex>
+        worldPosition.y-=earthDrop(worldPosition.xz-cameraPosition.xz);
         gl_Position = projectionMatrix*viewMatrix*worldPosition;
       }`,
     fragmentShader: /* glsl */ `
       varying vec3 surfacePosition;
-      #ifdef WATER_GRID_WIDTH
+      varying float siteDistance;
       varying vec3 meshScatter;
       varying vec2 meshOrbit;
-      #endif
-      #ifdef BREAKER_BODY
-      varying vec4 breakerProfile;
-      #else
       varying vec2 gridPoint;
+      #ifdef WATER_TILE_WIDTH
+      varying vec4 longSlopeSun,longGroup;
       #endif
-      uniform sampler2D reflectionMap;
+      uniform sampler2D reflectionMap,reflectionDepth;
       uniform mat4 reflectionMatrix;
-      uniform float turbidity;
-      uniform float cameraWaterline;
-      uniform float horizonHazeDistance;
+      uniform float cameraWaterline,waterLevel;
+      uniform vec4 portSurface;
+      uniform float lensNear;
       uniform float refractionEnabled;
       uniform bool receiveShadow;
+      uniform ivec2 sampleCounts;
       #include <common>
       #include <packing>
       #include <shadowmap_pars_fragment>
@@ -1010,48 +1193,92 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
       #define WATER_PIXEL
       ${wavesGLSL}
       ${hullWavesGLSL}
-      ${waterDetailsGLSL}
-      ${foamLightGLSL}
+      uniform vec3 sunDirection,solarIrradiance;
+      uniform vec2 surfaceCurrent;
+      ${vesselShadowGLSL}
+      #if NUM_DIR_LIGHT_SHADOWS > 0
+      uniform float solarFootprint;
+      float solarVisibility(){
+        vec3 p=vDirectionalShadowCoord[0].xyz/vDirectionalShadowCoord[0].w;
+        if(any(greaterThan(abs(p-.5),vec3(.5))))return 1.;
+        p.z+=directionalLightShadows[0].shadowBias;
+        vec2 size=directionalLightShadows[0].shadowMapSize,texel=1./size;
+        const vec2 disk[${sunSamples}]=vec2[${sunSamples}](${disc});
+        float search=solarFootprint*p.z;
+        float center=unpackRGBAToDepth(texture2D(directionalShadowMap[0],p.xy));
+        float depth=max(0.,p.z-center),count=step(1.e-7,depth);
+        for(int i=0;i<sampleCounts.x;i++){
+          vec2 offset=search*disk[i];
+          float d=p.z-unpackRGBAToDepth(texture2D(directionalShadowMap[0],p.xy+offset));
+          float possible=step(length(offset),solarFootprint*d+texel.x)*step(1.e-7,d);
+          depth+=possible*d;count+=possible;
+        }
+        if(count==0.)return 1.;
+        float radius=solarFootprint*depth/count;
+        if(radius<texel.x)return getShadowMask();
+        float lit=0.;
+        for(int i=0;i<sampleCounts.x;i++){
+          vec2 uv=(p.xy+radius*disk[i])*size-.5,f=fract(uv),lo=(floor(uv)+.5)*texel;
+          float a=texture2DCompare(directionalShadowMap[0],lo,p.z);
+          float b=texture2DCompare(directionalShadowMap[0],lo+vec2(texel.x,0.),p.z);
+          float c=texture2DCompare(directionalShadowMap[0],lo+vec2(0.,texel.y),p.z);
+          float d=texture2DCompare(directionalShadowMap[0],lo+texel,p.z);
+          lit+=mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+        }
+        return lit/${sunSamples}.;
+      }
+      #endif
+      ${subseaGLSL}
       ${refractionGLSL}
-      uniform sampler2D windSeaMap;
-      uniform sampler2D foamCoverageMap;
-      uniform vec2 breakingGroup;
+      uniform sampler2D windSeaMap,windField;
+      uniform sampler2D washMap;
+      uniform vec4 washArea;
       uniform vec2 lightReach;
-      uniform float windStrength;
       uniform vec2 windDirection,windRms;
-      uniform sampler2D visibleSlopes,capillaryCounts;
-      vec2 reflectedSkyFootprint(vec3 v,vec3 n,vec3 r,vec2 axis){
+      #ifndef PROFILE_DIRS
+      uniform sampler2D visibleSlopes;
+      #endif
+      uniform sampler2D capillaryCounts;
+      vec3 reflectedSlopeDelta(vec3 v,vec3 n,vec2 axis){
         vec3 a=vec3(axis.x,0.,axis.y),dn=-n.y*(a-n*dot(n,a));
-        vec3 dr=2.*(dot(v,dn)*n+dot(v,n)*dn);
-        float h=max(1.e-7,dot(r.xz,r.xz));
-        return vec2(.159154943*dot(vec2(-r.z,r.x),dr.xz)/h,.318309886*dr.y*inversesqrt(h));
+        return 2.*(dot(v,dn)*n+dot(v,n)*dn);
       }
-      float waterFresnel(float cosine){
-        float c=clamp(cosine,0.,1.),eta2=1.333*1.333,k=sqrt(eta2-1.+c*c);
-        vec2 r=(vec2(c,eta2*c)-k)/(vec2(c,eta2*c)+k);
-        return .5*dot(r,r);
+      vec2 reflectedObjectFootprint(vec3 v,vec3 n,vec2 axis,vec4 clip,float travel){
+        vec4 d=reflectionMatrix*vec4(travel*reflectedSlopeDelta(v,n,axis),0.);
+        float w=max(.001,clip.w);
+        return .5*(d.xy-clip.xy*d.w/w)/w;
       }
-      float facetFresnel(vec3 v,vec2 g){
-        return waterFresnel((v.y-dot(v.xz,g))*inversesqrt(1.+dot(g,g)));
+      ${waterFresnelGLSL}
+      vec2 facetFresnel(vec3 v,vec2 g){
+        return waterReflectance((v.y-dot(v.xz,g))*inversesqrt(1.+dot(g,g)));
       }
       float hiddenProjectedArea(vec3 d,mat2 axes,vec3 covariance);
-      vec3 oceanSkyReflection(vec3 v,vec2 slope,vec2 broadSlope,vec3 covariance,mat2 axes,vec3 waterLight,out float fresnel){
+      vec4 waterOptics(vec2 index){
+        #ifdef PROFILE_DIRS
+        return textureLod(waveProfiles,(index+vec2(.5,float(3*PROFILE_DIRS)+.5))/vec2(textureSize(waveProfiles,0)),0.);
+        #else
+        return textureLod(visibleSlopes,(index+.5)/vec2(textureSize(visibleSlopes,0)),0.);
+        #endif
+      }
+      vec3 oceanSkyReflection(vec3 v,vec2 slope,vec2 broadSlope,vec3 covariance,mat2 axes,vec3 waterLight,float facetBalance,float unresolved,out float fresnel){
         float sx=sqrt(covariance.x),cor=covariance.z/sx;
         vec2 ax=axes*vec2(sx,cor),ay=axes*vec2(0.,sqrt(max(0.,covariance.y-cor*cor)));
         vec2 projected=-vec2(dot(ax,v.xz),dot(ay,v.xz));
         float sigma=length(projected),t=(v.y-dot(v.xz,slope))/max(1.e-7,sigma);
         vec2 dir=sigma>1.e-7?projected/sigma:vec2(1.,0.);
         vec2 along=ax*dir.x+ay*dir.y,across=ay*dir.x-ax*dir.y;
-        float u=.5+.5*t/(1.+abs(t)),width=float(textureSize(visibleSlopes,0).x);
-        vec4 bins=textureLod(visibleSlopes,vec2((u*(width-1.)+.5)/width,.5),0.);
+        float u=127.*(.5+.5*t/(1.+abs(t)));
+        vec4 bins=waterOptics(vec2(u,unresolved));
         if(t<0.){bins/=1.-t;bins.xz-=t;}
         vec3 sum=vec3(0.);float weights=0.;
-        for(int i=0;i<2;i++){
+        for(int i=0;i<sampleCounts.y;i++){
           vec2 stats=i==0?bins.xy:bins.zw,g=slope+stats.x*along;
           vec3 n=normalize(vec3(-g.x,1.,-g.y)),r=reflect(-v,n);
-          vec2 uv=vec2((atan(r.z,r.x)+skyAzimuth)*.159154943+.5,asin(clamp(r.y,-1.,1.))*.318309886+.5);
-          float f=.5*(facetFresnel(v,g-stats.y*along)+facetFresnel(v,g+stats.y*along));
-          vec3 incoming=skyRadianceScale*textureGrad(indirectSkyMap,uv,2.*stats.y*reflectedSkyFootprint(v,n,r,along),2.*reflectedSkyFootprint(v,n,r,across)).rgb;
+          vec2 latitude=skyLatitude(r.y,0.),uv=skyUV(r,latitude.x);
+          float share=i==0?.5+.5*facetBalance:.5-.5*facetBalance;
+          vec2 f=share*(facetFresnel(v,g-stats.y*along)+facetFresnel(v,g+stats.y*along));
+          vec3 dx=2.*stats.y*reflectedSlopeDelta(v,n,along),dy=2.*reflectedSlopeDelta(v,n,across);
+          vec3 incoming=skyRadianceScale*textureGrad(indirectSkyMap,uv,skyFootprint(r,dx,latitude.y),skyFootprint(r,dy,latitude.y)).rgb;
           float height=r.y-dot(broadSlope,r.xz);
           float clear=max(0.,height);
           float hidden=hiddenProjectedArea(vec3(r.x,abs(height),r.z),axes,covariance);
@@ -1062,28 +1289,74 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
             float rise=max(dot(broadSlope,ray)+1.25*rms,r.y/max(.001,length(r.xz))+.45*rms);
             vec3 otherFace=normalize(vec3(-rise*ray.x,1.,-rise*ray.y));
             vec3 second=reflect(r,otherFace);
-            vec3 sky=skyRadianceScale*textureLod(indirectSkyMap,skyUV(second),log2(max(1.,float(textureSize(indirectSkyMap,0).y)*rms*.64))).rgb;
+            vec2 secondUV=skyUV(second,skyLatitude(max(0.,second.y),0.).x);
+            vec3 sky=skyRadianceScale*textureLod(indirectSkyMap,secondUV,log2(max(1.,float(textureSize(indirectSkyMap,0).y)*rms*.64))).rgb;
             incoming=mix(mix(waterLight,sky,waterFresnel(-dot(r,otherFace))),incoming,visibility);
           }
-          sum+=f*incoming;
-          weights+=f;
+          sum+=dot(f,vec2(.08,.92))*incoming;
+          weights+=dot(f,vec2(.5));
         }
         fresnel=.5*weights;
         return sum/weights;
       }
       ${windCoordinatesGLSL}
-      ${activeLipGLSL}
       uniform sampler2D windMoments;
-      float capillaryGlitter(vec2 water,float density,vec3 h,float vh){
+      float distantCrestCoverage(vec2 uv,vec2 dx,vec2 dy,vec2 major,vec2 minor,vec2 up,float masking){
+        mat2 screen=inverse(mat2(dx,dy));
+        vec2 center=uv-.20*(up.x*dx+up.y*dy);
+        bool swapAxis=abs(major.y)>abs(major.x);
+        vec2 m=swapAxis?major.yx:major,p=swapAxis?center.yx:center;
+        m*=sign(m.x);
+        float radius=1.55+.27*length(up),margin=.09+1.55*length(minor);
+        vec2 lo=p-radius*m,hi=p+radius*m;
+        float cover=0.;
+        uint seed=floatBitsToUint(physicalPhases[0]);
+        for(int x=int(floor(lo.x-margin));x<=int(floor(hi.x+margin));x++){
+          vec2 u=clamp(vec2(x,x+1),lo.x,hi.x);
+          vec2 y=p.y+(u-p.x)*m.y/m.x;
+          for(int z=int(floor(min(y.x,y.y)-2.*margin));z<=int(floor(max(y.x,y.y)+2.*margin));z++){
+            ivec2 cell=swapAxis?ivec2(z,x):ivec2(x,z);
+            uint h=seaHash(cell,seed);
+            float phase=oceanTime*(.10+.065*float(h&255u)/255.)+float(h>>16u)/65536.;
+            uint event=seaHash(cell,h^uint(floor(phase))*0x9e3779b9u);
+            float column=128.+float(event&31u);
+            vec4 head=waterOptics(vec2(column,0.));
+            vec2 shape=waterOptics(vec2(column,1.)).xy;
+            float gain=.62+1.06*float((event>>8u)&255u)/255.;
+            vec2 along=screen*(head.zw*(1.08*gain/64.));
+            vec2 tangent=normalize(head.zw);
+            vec2 across=screen*(vec2(-tangent.y,tangent.x)*(.59*shape.y*gain/64.));
+            vec2 rise=up*(.095*gain);
+            vec2 offset=screen*(vec2(cell)+head.xy-uv)+up*(.20*gain);
+            vec3 xAxis=vec3(along.x,across.x,rise.x),yAxis=vec3(along.y,across.y,rise.y);
+            vec3 q=vec3(dot(xAxis,xAxis),dot(yAxis,yAxis),dot(xAxis,yAxis));
+            float area=length(cross(xAxis,yAxis));
+            q.xy+=vec2(.14);
+            float det=q.x*q.y-q.z*q.z;
+            float d=(dot(q.yx,offset*offset)-2.*q.z*offset.x*offset.y)/det;
+            float age=fract(phase),life=smoothstep(0.,.18,age)*(1.-smoothstep(.38,.96,age));
+            float horizon=log(1.+exp(-4.25*shape.x*gain));
+            cover+=exp(-masking*horizon)*life*area*inversesqrt(det)*exp(-.5*d);
+          }
+        }
+        return cover;
+      }
+      vec4 capillaryGroups(vec2 chart,out float roughnessVariation){
+        vec2 water=chart-vec2(.84,.12)*oceanTime;
+        vec2 uv=windUV(water/vec2(.95,4.5)+physicalPhases[0]);
+        vec2 wind=texture2D(windField,uv).rg-.5;
+        roughnessVariation=wind.x+1.1*wind.y;
+        vec2 group=water*mat2(.78,.626,-.626,.78)/vec2(.085,.14)+12.*physicalPhases[0];
+        group=(group+4.*wind)/512.+.31;
+        return texture2D(capillaryCounts,group);
+      }
+      float capillaryGlitter(vec2 water,float density,vec3 h,float vh,vec4 groups){
         const float cell=.048,capillaryLength=.0027,solarSolidAngle=.000068;
         float count=pow(cell/capillaryLength,2.)*solarSolidAngle*density/max(.0001,4.*vh*h.y*h.y*h.y);
         vec2 uv=((water-vec2(.23,.035)*oceanTime)/cell+140.*h.xz/max(.06,h.y))/512.;
         vec4 samples=textureGrad(capillaryCounts,uv,dFdx(uv),dFdy(uv));
         float level=clamp(.5*log2(max(count,1.e-6)*32.),0.,3.);
         vec4 weights=max(vec4(0.),1.-abs(vec4(0.,1.,2.,3.)-level));
-        vec2 group=(water-vec2(.84,.12)*oceanTime)*mat2(.78,.626,-.626,.78)/vec2(.42,.67)+12.*physicalPhases[0];
-        group+=2.*vec2(seaNoise(group/11.),seaNoise(group/11.+31.7));
-        vec4 groups=textureGrad(capillaryCounts,group/512.+.31,dFdx(group)/512.,dFdy(group)/512.);
         float variation=min(1.,sqrt(2./max(count,1.e-6)));
         float cluster=1.+.83*(dot(groups,weights)-1.)*variation;
         return cluster*(1.+.78*(dot(samples,weights)-1.)*variation);
@@ -1096,9 +1369,9 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
         float a=height/width;
         return width*max(0.,1.-1.259*a+.396*a*a)/(3.535+2.181*a);
       }
-      vec4 windSample(vec2 uv,mat2 axes,vec2 amplitude,inout vec3 covariance){
-        vec3 mean=texture2D(windSeaMap,uv).rgb-.5;
-        vec4 moments=texture2D(windMoments,uv);
+      vec4 windSample(vec2 uv,mat2 axes,vec2 amplitude,float lodBias,inout vec3 covariance){
+        vec3 mean=texture2D(windSeaMap,uv,lodBias).rgb-.5;
+        vec4 moments=texture2D(windMoments,uv,lodBias);
         vec3 local=moments.rgb-mean.xyx*mean.xyy;
         local.xy=max(local.xy,vec2(0.));
         float limit=sqrt(local.x*local.y);
@@ -1108,357 +1381,328 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
         covariance+=vec3(rotated[0][0],rotated[1][1],rotated[0][1]);
         return vec4(basis*mean.xy,mean.z,moments.a);
       }
-      vec3 windSea(vec2 chart,mat2 slopes,mat2 basis,out vec3 covariance){
+      vec2 windSea(vec2 chart,mat2 slopes,mat2 basis,vec2 rms,float roughnessVariation,out vec3 covariance,out vec2 crest){
         vec3 lost=vec3(0.),shortLost=vec3(0.);
-        vec4 chop=windSample(chopUV(chart,oceanTime),mat2(1.),vec2(.62,.51),lost);
-        vec2 envelope=shortWaveEnvelope(chop.w,max(length(dFdx(chart)),length(dFdy(chart))));
-        vec4 ripple=windSample(rippleUV(chart,oceanTime),crossSea,envelope.x*rippleGain,shortLost);
-        vec4 oblique=windSample(crossingUV(chart,oceanTime),crossing,envelope.x*crossingGain,shortLost);
-        vec2 broadGain=1.+envelope.y*(rippleGain*(13./64.)*ripple.w+crossingGain*(29./64.)*oblique.w)/vec2(.62,.51);
-        vec2 slope=broadGain*chop.xy+ripple.xy+oblique.xy;
-        lost=lost*vec3(broadGain*broadGain,broadGain.x*broadGain.y)+shortLost;
-        slope+=windSample((chart-vec2(.65,.07)*oceanTime)/2.7+.67,mat2(1.),vec2(.50,.43),lost).xy;
-        slope+=windSample((chart*crossing-vec2(.36,.09)*oceanTime)/.88+.21,crossing,vec2(.27,.23),lost).xy;
-        float stretch=1.-clamp((chop.z+.3*ripple.z)*.64,-.20,.19);
-        vec2 gain=windRms*sqrt(.84)/(vec2(.2034,.1793)*stretch);
+        vec4 chop=windSample(chopUV(chart,oceanTime),mat2(1.),vec2(.62,.51),0.,lost);
+        float footprint=max(length(dFdx(chart)),length(dFdy(chart)));
+        vec2 envelope=shortWaveEnvelope(chop.w,footprint);
+        vec4 oblique=windSample(crossingUV(chart,oceanTime),crossing,envelope.x*crossingGain,0.,shortLost);
+        vec2 crossGradient=crossing*((oblique.xy*crossing)*vec2(69.4,44.9)/(29.*envelope.x*crossingGain));
+        mat2 rippleAxes=crossSea+outerProduct(crossGradient,rippleDrift*crossSea);
+        vec4 ripple=windSample(rippleUV(chart,oceanTime,oblique.w),rippleAxes,envelope.x*rippleGain,0.,shortLost);
+        vec2 shortHeight=rippleGain*(13./64.)*ripple.w+crossingGain*(29./64.)*oblique.w;
+        vec2 gain=rms/windSlopeRms;
+        float windHeight=chop.w+envelope.x*dot(gain,shortHeight)/dot(gain,vec2(.62,.51));
+        float crestSlope=windCrest(windHeight).y;
+        vec2 broadGain=1.+envelope.y*shortHeight/vec2(.62,.51);
+        vec2 slope=crestSlope*(broadGain*chop.xy+ripple.xy+oblique.xy);
+        float slopePower=mix(crestSlope*crestSlope,1.414,smoothstep(.9,4.5,footprint));
+        lost=slopePower*(lost*vec3(broadGain*broadGain,broadGain.x*broadGain.y)+shortLost);
+        float crestGain=.62+.94*smoothstep(-.10,.27,windHeight+.55*ripple.w+.18*oblique.w);
+        vec3 fineLost=vec3(0.);
+        vec2 fineUV=(chart*transpose(crossing)-vec2(.92,.12)*oceanTime)/vec2(4.8,3.8)+.67;
+        vec4 fine=windSample(fineUV,transpose(crossing),crestGain*vec2(1.42,1.17),.20,fineLost);
+        float tipSlope=.55+1.30*smoothstep(-.035,.22,fine.w);
+        slope+=tipSlope*fine.xy;
+        lost+=mix(tipSlope*tipSlope,1.186,smoothstep(.13,.8,footprint))*fineLost;
+        vec2 capillaryUV=(chart*crossing-vec2(.50,.12)*oceanTime)/1.7+.21;
+        vec4 capillary=windSample(capillaryUV,crossing,sqrt(crestGain)*vec2(.35,.28),1.1,lost);
+        slope+=capillary.xy;
+        crest.x=chop.w+envelope.x*(.20*ripple.w+.45*oblique.w);
+        float tip=texture2D(windSeaMap,capillaryUV).b-.5;
+        crest.y=1.35*fine.z-.75*fine.x+.18*ripple.z+.20*oblique.z+3.4*tip-1.2*capillary.x;
+        gain*=sqrt(.84);
         mat2 gainBasis=mat2(slopes[0]*gain.x,slopes[1]*gain.y);
         mat2 filtered=gainBasis*mat2(lost.x,lost.z,lost.z,lost.y)*transpose(gainBasis);
-        covariance=vec3(.16*windRms*windRms,0.)+vec3(filtered[0][0],filtered[1][1],filtered[0][1]);
-        return vec3(basis*(gainBasis*slope),(.64*chop.z+.36*ripple.z)*6.7);
+        float variation=3.6*(ripple.x+.60*oblique.x)+2.6*fine.x+1.9*fine.z+1.4*capillary.z;
+        float capillaryGain=clamp(1.+.65*mix(variation,6.5*roughnessVariation+(5.8+3.*roughnessVariation)*ripple.z,smoothstep(.35,2.2,footprint)),.63,1.45);
+        covariance=capillaryGain*capillaryGain*(vec3(.16*rms*rms,0.)+vec3(filtered[0][0],filtered[1][1],filtered[0][1]));
+        return basis*(gainBasis*slope);
       }
 
-      uniform sampler2D foamParcelMap,foamFilmMap;
-      uniform float windCrestHeight;
-      vec2 parcelDrift(float age,vec2 velocity){
-        return vec2(windCrestHeight*(.65+1.45*(1.-exp(-2.8*age))),0.)+age*velocity;
-      }
-      float integratedBreakingFoam(vec2 p,vec2 water,vec2 chart,vec2 shear,float gust){
-        vec4 band=physicalBands[PEAK_BAND];
-        float phase=dot(band.xy,p)-band.z*oceanTime+physicalPhases[PEAK_BAND];
-        vec2 uv=chopUV(chart,oceanTime);
-        vec2 dx=dFdx(uv),dy=dFdy(uv);
-        vec2 parcelUV=(windDomain(water,0.)+.75*shear)/vec2(12.,9.6);
-        vec2 parcelDx=dFdx(parcelUV),parcelDy=dFdy(parcelUV);
-        vec2 rippleDx=dFdx(chart)*crossSea/13.,rippleDy=dFdy(chart)*crossSea/13.;
-        float footprint=256.*max(length(dx),length(dy));
-        float blend=smoothstep(1.25,2.25,footprint);
-        vec4 coverage=textureGrad(foamCoverageMap,uv,dx,dy);
-        vec4 parcels=textureGrad(foamParcelMap,parcelUV,parcelDx,parcelDy);
-        vec3 distance=abs(mod(phase,6.28318530718)*.47746483-vec3(0.,1.,2.));
-        distance=min(distance,3.-distance);
-        float exposure=mix(sqrt(gust),lipExposure(gust),.20),areaCoverage=exposure*dot(coverage.rgb,max(vec3(0.),1.-distance));
-        const vec3 ages=vec3(.34,.46,.20);
-        float mean=dot(textureLod(foamParcelMap,vec2(.5),8.).gba,ages);
-        areaCoverage*=mix(1.,dot(parcels.gba,ages)/mean,.40);
-        if(blend==1.)return areaCoverage;
-        parcels=foamMass(parcels);
-        float frequency=band.z-dot(band.xy,surfaceCurrent),steepness=band.w*length(band.xy);
-        vec2 driftVelocity=(vec2(.14,0.)+.65*shear)*windStrength;
-        float oldGust=windExposure(water-parcelDrift(foamLife,driftVelocity),oceanTime-foamLife);
-        float oldExposure=mix(sqrt(oldGust),lipExposure(oldGust),.20);
-        vec2 startChart,endChart=windDomain(water-parcelDrift(0.,driftVelocity),oceanTime);
-        vec2 waveK=vec2(dot(band.xy,windDirection),dot(band.xy,vec2(-windDirection.y,windDirection.x)));
-        float foam=0.,startAge=0.,invSpan=0.;
-        for(int i=0;i<20;i++){
-          float age=foamAge(float(i)),dt=foamAge(float(i+1))-age,t=oceanTime-age;
-          vec2 drift=parcelDrift(age,driftVelocity);
-          if(i%5==0){
-            float endAge=foamAge(float(i+5));
-            startAge=age;invSpan=1./(endAge-age);
-            startChart=endChart;
-            endChart=windDomain(water-parcelDrift(endAge,driftVelocity),oceanTime-endAge);
-          }
-          vec2 history=mix(startChart,endChart,(age-startAge)*invSpan);
-          vec2 primary=chopUV(history,t),shortWave=rippleUV(history,t);
-          float air;
-          if(i<8){
-            vec3 chop=textureGrad(windSeaMap,primary,dx,dy).rgb-.5;
-            vec3 ripple=textureGrad(windSeaMap,shortWave,rippleDx,rippleDy).rgb-.5;
-            air=windGroupActivity(windMoments,primary)*breakingAir(chop,ripple,steepness*sin(phase-dot(waveK,drift)+age*frequency));
-          }else{
-            float lod=log2(max(footprint,4.*(.35+.42*age)));
-            air=textureLod(foamCoverageMap,primary,lod).a+.19*textureLod(foamCoverageMap,shortWave,lod+2.30).a;
-          }
-          air*=mix(exposure,oldExposure,age/foamLife);
-          foam+=foamDeposit(air,parcelMass(parcels,age),age,dt);
-        }
-        return mix(1.-exp(-foam),areaCoverage,blend);
-      }
-      float crestCoverage(vec4 packet,float chop,float lace,float threshold,float phaseVariance,vec2 water,vec2 shear,vec2 dx,vec2 dy){
-        float amplitude=length(packet.xy);
-        vec2 phase=packet.xy/max(.001,amplitude);
-        float breaking=smoothstep(threshold-.55,threshold+.38,amplitude);
-        float lipWidth=.14+.17*breaking;
-        float width=sqrt(lipWidth*lipWidth+phaseVariance);
-        float crossing=packet.w*.85+chop*.70;
-        float pieces=smoothstep(-.74,.78,crossing);
-        float age=clamp(atan(phase.y,phase.x+.00001)/physicalBands[PEAK_BAND].z,0.,2.6);
-        const vec2 scale=vec2(21.,32.);
-        vec2 flow=vec2(.22,0.)+vec2(2.1,.74)*shear;
-        vec4 film=textureGrad(foamFilmMap,(water-age*flow)/scale,dx/scale,dy/scale);
-        float offset=(phase.y+.10+.22*clamp(crossing,-1.8,1.8)+.32*(film.g-.58))/width;
-        float lip=max(0.,phase.x)*exp(-.5*offset*offset)*lipWidth/width;
-        float trail=pow(max(0.,dot(phase,vec2(.72,.694))),6.);
-        float front=(.06+.94*pieces)*lip;
-        front*=mix(film.r,1.,smoothstep(.40,.90,front));
-        float tail=.76*(.16+.84*pieces)*lace*trail*filmAtAge(film,age/2.6);
-        return breaking*(front+tail);
-      }
-      float groupWhitecaps(vec4 packet,vec2 p,vec2 dx,vec2 dy,vec3 v,float chop,float holes,float windPatch,vec2 water,vec2 shear,mat2 axes){
-        float threshold=sqrt(max(.45,breakingGroup.x-6.82*log(windPatch)));
-        float mean=breakingGroup.y*pow(windPatch,3.41);
-        float lace=smoothstep(-.8,1.05,chop+1.1*(holes-.5));
-        vec2 phaseNormal=vec2(-packet.y,packet.x)/max(.0625,dot(packet.xy,packet.xy));
-        vec2 span=vec2(dot(phaseNormal,dFdx(packet.xy)),dot(phaseNormal,dFdy(packet.xy)));
-        vec2 wx=dx*axes,wy=dy*axes;
-        float coverage=crestCoverage(packet,chop,lace,threshold,dot(span,span)/12.,water,shear,wx,wy);
-        coverage=mix(mean,coverage,smoothstep(.035,.65,packet.z));
-        bool alongX=dot(dx,dx)>dot(dy,dy);
-        vec2 major=alongX?dx:dy,minor=alongX?dy:dx;
-        float phaseSpan=length(physicalBands[PEAK_BAND].xy)*length(major);
-        float blend=smoothstep(.58,1.5,phaseSpan);
-        if(blend==0.)return coverage;
-        if(phaseSpan>=32.)return mean;
-        vec4 s=vec4(0.),c=vec4(0.),crossing=vec4(0.),slopeToEye=vec4(0.);
-        float resolved=0.;
-        vec2 cellWidth2=vec2(.0625*dot(major,major),dot(minor,minor));
-        for(int i=0;i<WAVE_COUNT;i++){
-          vec4 b=physicalBands[i];
-          vec2 w=packetWeights[i].xy;
-          float step=dot(b.xy,major);
-          vec2 q2=wavePhaseWidth2(b.xy,vec2(.25*step,dot(b.xy,minor)),cellWidth2);
-          float span2=max(q2.x,q2.y);
-          if(w.x+w.y<.015 || span2>=9.61)continue;
-          float footprint=sqrt(span2);
-          float transfer=(1.-smoothstep(1.2,3.1,footprint))*exp(-footprint*footprint/24.);
-          vec4 phases=dot(b.xy,p)-b.z*oceanTime+physicalPhases[i]+vec4(-.375,-.125,.125,.375)*step;
-          vec4 sine=sin(phases)*transfer,cosine=cos(phases)*transfer;
-          s+=w.x*sine;c+=w.x*cosine;crossing+=w.y*sine;
-          resolved+=.5*w.x*w.x*transfer*transfer;
-          slopeToEye+=b.w*dot(b.xy,v.xz)*cosine;
-        }
-        vec4 projected=max(vec4(.002),v.y-slopeToEye),foam;
-        vec2 longAxis=major*axes,shortAxis=minor*axes;
-        for(int j=0;j<4;j++){
-          vec2 parcel=water+(.25*float(j)-.375)*longAxis;
-          foam[j]=crestCoverage(vec4(s[j],c[j],resolved,crossing[j]),chop,lace,threshold,.012,parcel,shear,.25*longAxis,shortAxis);
-        }
-        float area=dot(foam,projected)/dot(projected,vec4(1.));
-        area=mix(mean,area,smoothstep(.05,.72,resolved)*(1.-smoothstep(20.,32.,phaseSpan)));
-        return mix(coverage,area,blend);
-      }
       void main() {
         vec2 p = surfacePosition.xz;
         vec3 toEye = cameraPosition-surfacePosition;
         float range = length(toEye);
         vec3 v = normalize(toEye);
-        #ifdef BREAKER_BODY
-        vec2 wavePoint = waveDomain(p);
-        #else
-        vec2 wavePoint = waveDomain(gridPoint);
-        #endif
+        vec2 wavePoint = gridPoint;
         vec2 dx = dFdx(wavePoint), dy = dFdy(wavePoint);
         float pixelSpan = max(length(dx),length(dy));
-        vec2 orbit;vec3 lostVariance,relief;vec4 packet;
-        vec3 swell = swellWaves(wavePoint,dx,dy,orbit,lostVariance,relief,packet);
-        #ifdef WATER_GRID_WIDTH
-        swell+=meshScatter;orbit=meshOrbit;
-        #endif
-        #ifndef BREAKER_BODY
-        if(physicalWaveSpectrum){
-          vec2 a=dFdx(p),b=dFdy(p),dh=vec2(dot(swell.yz,dx),dot(swell.yz,dy));
-          swell.yz=(dh.x*vec2(b.y,-b.x)+dh.y*vec2(-a.y,a.x))/(a.x*b.y-a.y*b.x);
+        vec2 orbit,relief;vec3 lostVariance,packet;
+        vec4 blendWeights=surfaceBlend(wavePoint);
+        #ifdef WATER_TILE_WIDTH
+        float gridWeight=longGroup.w*(1.-smoothstep(.16,.45,pixelSpan));
+        vec3 swell=swellRange(wavePoint,dx,dy,blendWeights,CONTACT_BANDS,WAVE_COUNT,false,orbit,lostVariance,relief,packet);
+        vec2 longSlope=longSlopeSun.xy,longSun=longSlopeSun.zw;vec3 group=longGroup.xyz;
+        if(gridWeight<.9999){
+          vec2 o,sun;vec3 variance,g;
+          vec2 slope=swellRange(wavePoint,dx,dy,blendWeights,0,CONTACT_BANDS,true,o,variance,sun,g).yz;
+          longSlope=mix(slope,longSlope,gridWeight);longSun=mix(sun,longSun,gridWeight);
+          group=mix(g,group,gridWeight);lostVariance+=(1.-gridWeight)*variance;
         }
+        swell.yz+=longSlope;relief+=longSun;packet+=group;
+        #else
+        vec3 swell=swellWaves(wavePoint,dx,dy,blendWeights,orbit,lostVariance,relief,packet);
         #endif
-        vec4 hull=physicalWaveSpectrum?hullWaves(wavePoint,dx,dy):vec4(0.);
+        swell+=meshScatter;orbit=meshOrbit;
+        vec2 a=dFdx(p),b=dFdy(p),dh=vec2(dot(swell.yz,dx),dot(swell.yz,dy));
+        swell.yz=(dh.x*vec2(b.y,-b.x)+dh.y*vec2(-a.y,a.x))/(a.x*b.y-a.y*b.x);
+        vec3 hull=hullWaves(wavePoint,dx,dy);
         mat2 windAxes=mat2(windDirection,vec2(-windDirection.y,windDirection.x));
         vec3 covariance=vec3(0.);
         vec2 materialPoint=p-orbit;
         vec2 water=(materialPoint-surfaceCurrent*oceanTime)*windAxes;
         mat2 chartSlopes;
-        vec2 chart=windChart(water,oceanTime,false,chartSlopes);
-        float patchDetail=1.-smoothstep(14.,74.,pixelSpan);
-        chartSlopes=mat2(1.)+patchDetail*(chartSlopes-mat2(1.));
-        float windPatch=1.+patchDetail*(windExposure(water,oceanTime)-1.);
-        vec3 chop=physicalWaveSpectrum?windSea(chart,chartSlopes,windAxes,covariance):vec3(0.);
-        float groupRange=smoothstep(32.,128.,length(toEye.xz));
-        float roughnessGain=mix(mix(1.,windPatch,.45),windPatch*clamp(1.+.56*(.5*dot(packet.xy,packet.xy)-packet.z),.49,2.4),groupRange);
-        chop.xy*=sqrt(roughnessGain);
-        covariance*=roughnessGain;
-        covariance+=lostVariance;
-        vec2 slope=swell.yz+hull.yz+(physicalWaveSpectrum?chop.xy:rippleSlope(wavePoint,dx,dy));
-        vec3 n = normalize(vec3(-slope.x,1.,-slope.y));
-        #ifdef BREAKER_BODY
-        vec3 span=dFdx(surfacePosition)*dFdy(breakerProfile.w)-dFdy(surfacePosition)*dFdx(breakerProfile.w);
-        if(dot(span.xz,windAxes[1])<0.)span=-span;
-        span.y+=dot(chop.xy,span.xz);
-        vec2 run=windAxes*normalize(chartSlopes[0])*breakerProfile.x;
-        n=normalize(cross(span,vec3(run.x,breakerProfile.y+dot(chop.xy,run),run.y)));
-        if(dot(v,n)<0.)n=-n;
-        slope=-n.xz/max(.10,n.y);
-        #endif
-        vec3 color;
-
-        if (cameraPosition.y <= cameraWaterline) {
-          vec3 above = refract(-v,-n,1.333);
-          float depth=cameraWaterline-cameraPosition.y;
-          if(physicalWaveSpectrum){
-            vec3 scatter=underwaterLight(-v,depth,turbidity,sunDirection);
-            vec3 boundary=underwaterLight(reflect(-v,-n),0.,turbidity,sunDirection);
-            if(dot(above,above)>0.){
-              float r=waterFresnel(dot(above,n));
-              boundary=mix(skyRadiance(above),boundary,r);
-            }
-            vec3 absorb=mix(vec3(.82,.37,.23),vec3(2.3,1.6,1.2),turbidity);
-            color=mix(scatter,boundary,exp(-range*absorb));
-          }else{
-            color=vec3(.019,.070,.142);
-            if(dot(above,above)>.01)
-              color=mix(color,skyRadiance(normalize(above)),exp(-depth*mix(.36,1.45,turbidity))*(.23+.65*smoothstep(0.,.12,above.y)));
+        vec4 gust=windGust(water,oceanTime,dx*windAxes,dy*windAxes);
+        vec2 chart=windChart(water,oceanTime,chartSlopes)+vec2(gust.y,0.);
+        float roughnessVariation;
+        vec4 facets=capillaryGroups(chart,roughnessVariation);
+        float patchDetail=1.-smoothstep(8.,40.,pixelSpan);
+        vec2 alongWind=vec2(1.,0.)+gust.zw;
+        chartSlopes=mat2(alongWind,vec2(0.,1.))+patchDetail*(chartSlopes-mat2(1.));
+        vec2 rms=shortWaveRms(windRms,blendWeights);
+        float pixelArea=abs(dx.x*dy.y-dx.y*dy.x);
+        float acrossSpan=pixelArea/max(.00001,pixelSpan);
+        float windSpan=max(acrossSpan,pixelSpan/8.);
+        float windDetail=1.-smoothstep(.5,2.,windSpan*(9.84/64.));
+        vec2 chop=vec2(0.);
+        vec2 shortCrest=vec2(0.);
+        if(windDetail>0.)chop=windDetail*windSea(chart,chartSlopes,windAxes,rms,roughnessVariation,covariance,shortCrest);
+        vec2 lipUV=chopUV(chart,oceanTime),lipX=dFdx(lipUV),lipY=dFdy(lipUV);
+        float filteredLip=0.,windLoss=1.-windDetail;
+        vec3 viewRay=mat3(viewMatrix)*(-v);
+        vec2 planeRay=viewRay.xy/(-viewRay.z);
+        vec2 upPixels=(viewMatrix[1].xy+planeRay*viewMatrix[1].z)*gl_FragCoord.w/vec2(dFdx(planeRay.x),dFdy(planeRay.y));
+        float grazingWeight=smoothstep(6.,28.,pixelSpan)*smoothstep(5.,14.,pixelSpan/max(.0001,acrossSpan));
+        vec2 major=vec2(0.),minor=vec2(0.);
+        if(pixelSpan>.3){
+          vec2 guide=dot(lipX,lipX)>dot(lipY,lipY)?lipX:lipY;
+          vec2 axis=normalize(vec2(dot(lipX,guide),dot(lipY,guide)));
+          major=lipX*axis.x+lipY*axis.y;minor=lipY*axis.x-lipX*axis.y;
+          float segments=clamp(length(major)/(6.*length(minor)),1.,mix(10.,3.,grazingWeight));
+          vec2 filteredSlope=vec2(0.);
+          for(int i=0;i<int(ceil(segments));i++){
+            float start=float(i)/segments,width=min(1./segments,1.-start);
+            vec2 uv=lipUV+(start+.5*width-.5)*major,span=width*major;
+            filteredLip+=width*textureGrad(windField,uv,minor,span).a;
+            if(windLoss>0.)filteredSlope+=width*(textureGrad(windSeaMap,uv,minor,span).rg-.5);
           }
-        } else {
-          float sunVisible = getShadowMask();
-          float cosView = clamp(dot(n,v),0.,1.);
-          float fresnel = .0204 + .9796*pow(1.-cosView,5.);
-          float displacement=physicalWaveSpectrum?min(5.,.28+.21*range):min(.62,.10+.14*range);
-          vec3 shifted = surfacePosition + vec3(n.x,0.,n.z)*displacement;
-          vec4 projected = reflectionMatrix*vec4(shifted,1.);
-          vec2 uv = projected.xy/max(.001,projected.w)*.5+.5;
-          float frameEdge = min(min(uv.x,uv.y),1.-max(uv.x,uv.y));
-          float blur = max(smoothstep(4.,55.,range),smoothstep(.018,.20,pixelSpan));
-          // The capture contains objects against transparent black. The photographed
-          // sky is sampled with the actual wave normal, not a flat mirrored camera.
-          vec4 reflectedScene;
-          if(physicalWaveSpectrum){
-            vec4 plane=reflectionMatrix*vec4(surfacePosition,1.);
-            vec2 texel=.5*plane.xy/max(.001,plane.w)*vec2(textureSize(reflectionMap,0));
-            float footprint=max(length(dFdx(texel)),length(dFdy(texel)));
-            reflectedScene=textureLod(reflectionMap,clamp(uv,0.,1.),log2(max(1.,footprint))+1.+1.8*blur);
-          }else reflectedScene=texture2D(reflectionMap,clamp(uv,0.,1.),1.8*blur);
-          float reflectionWeight=reflectedScene.a*smoothstep(.0,.065,frameEdge);
+          vec2 slopeGain=sqrt(.84)*vec2(.62,.51)*rms/windSlopeRms;
+          chop+=windLoss*windAxes*(chartSlopes*(slopeGain*filteredSlope));
+        }
+        vec2 alongRms=alongWind*rms.x;
+        vec3 gustVariance=vec3(alongRms*alongRms+vec2(0.,rms.y*rms.y),alongRms.x*alongRms.y);
+        covariance=mix(gustVariance,covariance,windDetail*windDetail);
+        float groupRange=smoothstep(32.,128.,range);
+        float groupEnergy=.5*dot(packet.xy,packet.xy)-packet.z;
+        float windGain=mix(1.,gust.x,.45);
+        float roughnessGain=mix(windGain,gust.x*clamp(1.+.7*groupEnergy+.3*packet.x,.35,2.8),groupRange);
+        float unresolved=smoothstep(.35,2.2,pixelSpan);
+        vec2 peakK=physicalBands[PEAK_BAND].xy;
+        float groupSpan=max(abs(dot(peakK,dx)),abs(dot(peakK,dy)));
+        vec3 sunVariance=covariance*mix(roughnessGain,windGain,smoothstep(PI,4.*PI,groupSpan))+lostVariance;
+        chop*=sqrt(roughnessGain);
+        covariance*=mix(roughnessGain,windGain,unresolved);
+        covariance+=lostVariance;
+        vec2 slope=swell.yz+hull.yz+chop;
+        if(portSurface.w>0.)slope=mix(slope,portSurface.xy,portSurface.w*(1.-smoothstep(1.2*lensNear,3.4*lensNear,length(toEye.xz))));
+        vec3 n = normalize(vec3(-slope.x,1.,-slope.y));
+        vec3 color=vec3(0.);
+        #ifdef WATER_PORT
+        const float immersed=float(WATER_PORT);
+        #else
+        float immersed=portWetness(-v);
+        #endif
+        if (immersed>0.) {
+          vec3 face=dot(-v,n)>=0.?n:-n;
+          vec3 above = refract(-v,-face,1.333);
+          float depth=max(0.,cameraWaterline-cameraPosition.y);
+          vec3 down=reflect(-v,-n),origin=surfacePosition-boundaryOrigin.xyz;
+          float coverage=0.;
+          vec4 reflected=vec4(0.);
+          vec3 boundary=vec3(0.);
+          if(wetMin.w>range){
+            vec3 inv=1./mix(vec3(.000001),down,greaterThan(abs(down),vec3(.000001)));
+            vec3 a=(wetMin.xyz-surfacePosition)*inv,b=(wetMax-surfacePosition)*inv;
+            vec3 lo=min(a,b),hi=max(a,b);
+            vec2 interval=vec2(max(.001,max(lo.x,max(lo.y,lo.z))),min(wetMin.w-range,min(hi.x,min(hi.y,hi.z))));
+            reflected=boundaryHit(origin,down,interval,coverage);
+          }
+          if(coverage<1.){
+            float far=farPath(down,0.);
+            boundary=(1.-coverage)*waterVolume(surfacePosition,down,0.,max(0.,-far*down.y),far);
+          }
+          if(coverage>0.){
+            float objectDepth=max(0.,-reflected.w*down.y);
+            float vis=waterSky(surfacePosition+reflected.w*down,objectDepth);
+            boundary+=coverage*waterVolume(surfacePosition,down,0.,objectDepth,reflected.w)
+              +reflected.rgb*(.16+.84*vis)*exp(-objectDepth*waterDiffuse-reflected.w*waterBeam);
+          }
+          if(dot(above,above)>0.){
+            float r=waterFresnel(dot(above,face));
+            vec3 sky=skyRadiance(above,0.);
+            vec4 air=boundaryHit(origin,above,vec2(.001,20000.),coverage);
+            boundary=mix(air.rgb+(1.-coverage)*sky,boundary,r);
+          }
+          float interfaceWeight=lensPlane.w==.5?smoothstep(lensNear,2.*lensNear,1./gl_FragCoord.w):1.;
+          color=wetExposure*(portVolume(-v,depth,0.,range)+boundary*(interfaceWeight*exp(-range*waterBeam)));
+          if(interfaceWeight<1.){
+            float far=farPath(-v,depth);
+            color+=wetExposure*(1.-interfaceWeight)*portVolume(-v,depth,max(0.,depth+far*v.y),far)*exp(-range*waterBeam);
+          }
+        }
+        if(immersed<1.){
+          vec3 submerged=color;
+          vec2 hullGap=max(max(vesselLow.xz-p,p-vesselHigh.xz),vec2(0.));
+          #ifdef WATER_PORT
+          vec4 plane=reflectionMatrix*vec4(surfacePosition,1.);
+          vec3 reflectionNormal=normalize(mix(vec3(0.,1.,0.),n,.32));
+          vec3 bounce=reflect(-v,reflectionNormal);
+          vec4 ray=reflectionMatrix*vec4(bounce,0.);
+          float horizontal=max(.001,dot(bounce.xz,bounce.xz));
+          float travel=max(0.,dot(lightPile.xy-p,bounce.xz)/horizontal);
+          vec2 miss=p+travel*bounce.xz-lightPile.xy;
+          travel=max(0.,travel-sqrt(max(0.,lightPile.z*lightPile.z-dot(miss,miss))/horizontal));
+          vec2 ship=.5*(vesselLow.xz+vesselHigh.xz);
+          float toShip=dot(ship-p,bounce.xz)/horizontal;
+          if(toShip>0.&&distance(p+toShip*bounce.xz,ship)<.5*length(vesselHigh.xz-vesselLow.xz))travel=toShip;
+          travel=max(travel,min(max(0.,siteDistance-pileRadius),length(hullGap))/sqrt(horizontal));
+          vec4 projected=plane;
+          for(int i=0;i<2;i++){
+            vec2 probe=.5+.5*projected.xy/max(.001,projected.w);
+            float depth=textureLod(reflectionDepth,probe,0.).r,z=2.*depth-1.,denom=ray.z-z*ray.w;
+            if(depth<1.&&abs(denom)>.000001&&all(lessThan(abs(probe-.5),vec2(.5)))){
+              float hit=(z*plane.w-plane.z)/denom;
+              if(hit>0.)travel=hit;
+            }
+            projected=plane+travel*ray;
+          }
+          vec2 uv=.5+.5*projected.xy/max(.001,projected.w),flatUv=.5*plane.xy/max(.001,plane.w);
+          float sx=sqrt(covariance.x),corr=covariance.z/sx;
+          vec2 ax=windAxes*vec2(sx,corr),ay=windAxes[1]*sqrt(max(0.,covariance.y-corr*corr));
+          vec2 du=reflectedObjectFootprint(v,reflectionNormal,ax,projected,travel),dv=reflectedObjectFootprint(v,reflectionNormal,ay,projected,travel);
+          vec4 reflectedScene=textureGrad(reflectionMap,uv,dFdx(flatUv)+.65*du,dFdy(flatUv)+.65*dv);
+          float frameEdge=.5-max(abs(uv.x-.5),abs(uv.y-.5));
+          float phase=travel*length(physicalBands[PEAK_BAND].xy);
+          float waterAtHit=mix(waterLevel,surfacePosition.y+travel*dot(swell.yz,bounce.xz),exp(-.5*phase*phase));
+          float reflectionWeight=reflectedScene.a*smoothstep(0.,.015,frameEdge)*step(.001,projected.w)
+            *smoothstep(-.045,.045,surfacePosition.y+travel*bounce.y-waterAtHit);
           vec3 objectRadiance=reflectedScene.rgb/max(.001,reflectedScene.a);
-          float opticalDepth=range*marineExtinction;
-          float distanceHaze=physicalWaveSpectrum?1.-exp(-opticalDepth*opticalDepth):smoothstep(80.,horizonHazeDistance,range);
-
-          vec3 scatter = mix(vec3(.008,.035,.065),vec3(.020,.057,.092),turbidity);
-          vec3 face=n;
-          vec3 extinction = mix(vec3(.82,.37,.23),vec3(2.3,1.6,1.2),turbidity);
-          if(physicalWaveSpectrum){
-            #ifndef BREAKER_BODY
-            vec2 faceSlope=swell.yz+hull.yz+.32*chop.xy;
-            face=normalize(vec3(-faceSlope.x,1.,-faceSlope.y));
-            #endif
-            vec2 skyline=relief.yz/lightReach;
-            float sunSlope=sunDirection.y/max(.001,length(sunDirection.xz));
-            sunVisible*=smoothstep(-.035,.035,sunSlope-max(skyline.x,skyline.y));
-            float mu=max(0.,dot(face,sunDirection));
-            float underwaterCos=sqrt(1.-(1.-mu*mu)/(1.333*1.333));
-            vec3 beam=solarIrradiance*(sunVisible*mu*(1.-waterFresnel(mu))*.31831);
-            beam*=exp(clamp(relief.x,-.7,.7)-extinction*clamp(relief.y,-.9,1.8)/underwaterCos);
-            float crest=smoothstep(-.15,.32,swell.x+hull.x+.13*chop.z);
-            float forward=max(0.,dot(-v,sunDirection));
-            vec3 body=mix(vec3(.005,.012,.023),vec3(.012,.025,.045),turbidity);
-            scatter=body*(skyOnFace(face)+beam)+beam*vec3(.006,.037,.046)*crest*forward*forward;
-          }else scatter*=mix(.60,1.,sunVisible);
-          vec3 reflectedSky=physicalWaveSpectrum?oceanSkyReflection(v,slope,-face.xz/max(.12,face.y),covariance,windAxes,scatter,fresnel):skyReflection(reflect(-v,n),blur);
-          #ifdef BREAKER_BODY
-          float upright=smoothstep(.12,.58,n.y);
-          reflectedSky=mix(skyReflection(reflect(-v,n),blur),reflectedSky,upright);
-          fresnel=mix(waterFresnel(cosView),fresnel,upright);
           #endif
-          if(physicalWaveSpectrum)reflectedSky*=mix(vec3(.31,.36,.42),vec3(.80,.93,1.),min(1.,1.6*fresnel));
+          float airDepth=range*marineExtinction.y;
+
+          vec3 extinction = waterBeam;
+          vec2 faceSlope=swell.yz+hull.yz+.32*chop;
+          vec3 face=normalize(vec3(-faceSlope.x,1.,-faceSlope.y));
+          float sunVisible=0.;
+          #if NUM_DIR_LIGHTS > 0
+          sunVisible=vesselVisibility((vesselShadowMatrix*vec4(surfacePosition,1.)).xyz*.5+.5);
+          #if NUM_DIR_LIGHT_SHADOWS > 0
+          sunVisible*=solarVisibility();
+          #endif
+          vec2 skyline=relief/lightReach;
+          float sunSlope=sunDirection.y/max(.001,length(sunDirection.xz));
+          sunVisible*=smoothstep(-.035,.035,sunSlope-max(skyline.x,skyline.y));
+          #endif
+          vec3 body=waterScatter/(waterBack+waterDiffuse);
+          float contactLight=1.-smoothstep(0.,lightPile.z,min(length(hullGap),length(p-lightPile.xy)-lightPile.z));
+          float ambient=contactLight>0.?mix(1.,waterSky(surfacePosition,0.),contactLight):1.;
+          float sunOnFace=max(0.,dot(face,sunDirection))/sunDirection.y;
+          vec3 scatter=body*(submergedSky*ambient+submergedBeam*sunVisible*mix(1.,sunOnFace,groupRange));
+          float fresnel;
+          float hiddenArea=hiddenProjectedArea(v,windAxes,covariance);
+          float projectedAreaRatio=1.+unresolved*2.*hiddenArea/max(.012,abs(v.y));
+          float facetBalance=windDetail*mix(.65,.95,smoothstep(-.12,.30,shortCrest.x))
+            *clamp(sqrt(projectedAreaRatio)*(facets.b-facets.a+.26*(facets.g-facets.a)),-1.,1.);
+          if(grazingWeight>0.){
+            const float heightRms=${(options.seaWeather.waveHeightM/4).toFixed(6)};
+            vec2 footprint=major*sqrt(1.+12.*heightRms*heightRms*dot(upPixels,upPixels));
+            vec2 sight=(v.xz*windAxes)*chartSlopes*(vec2(.62,.51)*rms);
+            vec3 projection=vec3(sight*sight,2.*sight.x*sight.y);
+            float neighborhood=dot(textureGrad(windMoments,lipUV,10.*minor,footprint).rgb,projection);
+            float slices=clamp(length(footprint)/(8.*length(minor)),1.,9.);
+            float power=0.;
+            for(int i=0;i<int(ceil(slices));i++){
+              float start=float(i)/slices,width=min(1./slices,1.-start);
+              vec2 uv=lipUV+(start+.5*width-.5)*footprint;
+              power+=width*dot(textureGrad(windMoments,uv,minor,width*footprint).rgb,projection);
+            }
+            float balance=1.18*sqrt(projectedAreaRatio)*(1.-power/neighborhood);
+            facetBalance=mix(facetBalance,balance/(1.+abs(balance)),grazingWeight*mix(.68,1.,windLoss));
+          }
+          vec3 reflectedSky=oceanSkyReflection(v,slope,-face.xz/max(.12,face.y),covariance,windAxes,scatter,facetBalance,unresolved,fresnel);
+          #ifdef WATER_PORT
           vec3 reflection=mix(reflectedSky,objectRadiance,reflectionWeight);
+          #else
+          float coverage;
+          vec4 air=boundaryHit(surfacePosition-boundaryOrigin.xyz,reflect(-v,n),vec2(.001,20000.),coverage);
+          vec3 reflection=air.rgb+(1.-coverage)*reflectedSky;
+          #endif
           vec3 transmission = scatter;
-          float refractionWeight = smoothstep(.09,.30,v.y)*(physicalWaveSpectrum?
-            1.-smoothstep(.35,1.5,pixelSpan):1.-smoothstep(4.,14.,range));
+          float refractionWeight = smoothstep(.09,.30,v.y)*(1.-smoothstep(.35,1.5,pixelSpan));
           if (refractionEnabled > .5 && refractionWeight > 0.) {
-            vec3 broadNormal = normalize(vec3(-.52*swell.y,1.,-.52*swell.z));
+            vec3 broadNormal = normalize(mix(face,n,.55));
             vec3 refractedRay = refract(-v,broadNormal,1./1.333);
-            vec3 refracted = transmittedLight(surfacePosition,refractedRay,scatter,extinction);
+            float ci=clamp(dot(v,broadNormal),0.,1.),ct=sqrt(1.-(1.-ci*ci)/(1.333*1.333));
+            float cone=(1.-ci/(1.333*ct))*sqrt(.5*(covariance.x+covariance.y));
+            vec3 refracted = transmittedLight(surfacePosition,refractedRay,cone,scatter,extinction);
             transmission = mix(scatter,refracted,refractionWeight);
           }
+          vec3 glint=vec3(0.);
+          #if NUM_DIR_LIGHTS > 0
           vec3 halfVector=normalize(v+sunDirection);
           float solarCos=max(0.,dot(v,halfVector));
-          float solarFresnel=physicalWaveSpectrum?waterFresnel(solarCos):.0204+.9796*pow(1.-solarCos,5.);
-          vec3 glint;
-          if(physicalWaveSpectrum){
-            vec2 mismatch=(slope+halfVector.xz/max(.06,halfVector.y))*windAxes;
-            float determinant=covariance.x*covariance.y-covariance.z*covariance.z;
-            float exponent=dot(covariance.yx,mismatch*mismatch)-2.*covariance.z*mismatch.x*mismatch.y;
-            float density=exp(-.5*exponent/determinant)/(6.28318*sqrt(determinant));
-            float distribution=density/max(.04,pow(halfVector.y,4.));
-            float visibleArea=max(0.,v.y)*(1.+hiddenProjectedArea(sunDirection,windAxes,covariance)/sunDirection.y)+hiddenProjectedArea(v,windAxes,covariance);
-            glint=solarIrradiance*solarFresnel*distribution/max(.0001,4.*visibleArea);
-            glint*=capillaryGlitter(chart,density,halfVector,solarCos);
-          }else{
-            float halfAngle=max(0.,dot(n,halfVector));
-            float normalLight=max(0.,dot(n,sunDirection));
-            vec3 normalDx=dFdx(n),normalDy=dFdy(n);
-            float variance=max(dot(normalDx,normalDx),dot(normalDy,normalDy));
-            float alphaSquared=clamp(.00016+.35*variance+.003*blur,.00016,.025);
-            float denominator=halfAngle*halfAngle*(alphaSquared-1.)+1.;
-            float distribution=alphaSquared/(3.14159265*denominator*denominator);
-            float viewMask=2.*cosView/max(.001,cosView+sqrt(alphaSquared+(1.-alphaSquared)*cosView*cosView));
-            float lightMask=2.*normalLight/max(.001,normalLight+sqrt(alphaSquared+(1.-alphaSquared)*normalLight*normalLight));
-            glint=solarIrradiance*solarFresnel*distribution*viewMask*lightMask/max(.004,4.*cosView);
-          }
-          glint*=sunVisible*(physicalWaveSpectrum?1.:1.-distanceHaze);
-
-          vec2 pileDelta=p-pileCenters[0];
-          float pileDistance=length(pileDelta),pileEdge=pileDistance-pileRadius;
-          vec2 outward=pileDelta/max(.001,pileDistance);
-          float foam;
-          vec2 shear=texture2D(windSeaMap,water/15.7+.29).rg-.5;
-          vec2 parcel=water+1.6*shear;
-          #ifdef BREAKER_BODY
-          vec4 film=texture2D(foamParcelMap,parcel/3.25);
-          float column=breakerProfile.z;
-          foam=1.-exp(-column*(.19+2.4*film.r+.48*min(1.,column)));
-          #else
-          if(physicalWaveSpectrum){
-            float crest=smoothstep(-.04,.22,swell.x+.12*chop.z);
-            float boil=seaNoise(p*1.8+vec2(.18,-.12)*oceanTime);
-            float collar=exp(-pow((pileEdge-.12-.42*crest*boil)/(.08+.28*crest),2.));
-            float windFace=.32+.68*smoothstep(-.5,.65,-dot(outward,windDirection));
-            foam=crest*collar*(.22+.66*boil)*windFace;
-            float bubbles=texture2D(windSeaMap,(parcel+.28*(chop.xy*windAxes))/3.25).a;
-            float holes=smoothstep(.39,.83,bubbles);
-            foam*=.19+1.42*holes;
-            foam=max(foam,propellerFoam(p,chop.z));
-            foam=max(foam,hull.w*(.12+.63*holes)*(.45+.55*boil));
-            float film=integratedBreakingFoam(p,water,chart,shear,windPatch);
-            float filmTransmission=1.-waterFresnel(clamp(dot(face,v),0.,1.));
-            foam=max(foam,film*mix(filmTransmission,1.,smoothstep(.55,.92,film)));
-            foam=max(foam,groupRange*groupWhitecaps(packet,wavePoint,dx,dy,v,chop.z,holes,windPatch,parcel,shear,windAxes));
-          }else{
-            float windward=smoothstep(-.28,.68,dot(outward,vec2(-.923,-.385)));
-            vec2 foamUV=p*vec2(28.,35.)+vec2(-.30,-.11)*oceanTime;
-            float froth=seaNoise(foamUV+2.*seaNoise(p*8.-oceanTime*.13));
-            float fragments=smoothstep(.46,.76,froth);
-            float push=.014+.025*(.5+.5*sin(oceanTime*1.9+dot(p,vec2(3.2,1.4))));
-            float wash=exp(-pow((pileEdge-push)/.036,2.));
-            foam=wash*fragments*windward*smoothstep(-.01,.018,swell.x)*.70;
-            // Sparse trails follow the lee flow; there is no uniform white ring.
-            vec2 lee=vec2(dot(pileDelta,vec2(.923,.385)),dot(pileDelta,vec2(-.385,.923)));
-            float tail=smoothstep(.68,.78,lee.x)*(1.-smoothstep(.82,1.14,lee.x));
-            tail*=exp(-pow((abs(lee.y)-.22)/.11,2.));
-            foam=max(foam,tail*fragments*.13);
-            if(range<12.)foam=max(foam,wakeFoam(p));
-            foam*=(1.-smoothstep(9.,28.,range))*(1.-smoothstep(.02,.10,pixelSpan));
-          }
-
+          float solarFresnel=waterFresnel(solarCos);
+          vec2 mismatch=(slope+halfVector.xz/max(.06,halfVector.y))*windAxes;
+          float determinant=sunVariance.x*sunVariance.y-sunVariance.z*sunVariance.z;
+          float exponent=dot(sunVariance.yx,mismatch*mismatch)-2.*sunVariance.z*mismatch.x*mismatch.y;
+          float density=exp(-.5*exponent/determinant)/(6.28318*sqrt(determinant));
+          float distribution=density/max(.04,pow(halfVector.y,4.));
+          float visibleArea=max(0.,v.y)*(1.+hiddenProjectedArea(sunDirection,windAxes,sunVariance)/sunDirection.y)+hiddenProjectedArea(v,windAxes,sunVariance);
+          glint=solarIrradiance*solarFresnel*distribution/max(.0001,4.*visibleArea);
+          glint*=capillaryGlitter(chart,density,halfVector,solarCos,facets);
+          glint*=sunVisible;
           #endif
+
           color = mix(transmission,reflection,fresnel) + glint;
-          vec3 foamLight=physicalWaveSpectrum?litFoam(face,sunVisible):vec3(.66,.75,.73)*mix(.62,1.,sunVisible);
-          #ifdef BREAKER_BODY
-          foamLight+=.55*(.5-.5*face.y)*(.066*skyDiffuse+.934*scatter);
-          #endif
-          color=mix(color,foamLight,clamp(foam,0.,1.));
-          if (distanceHaze > 0.) {
-            vec3 direction=normalize(vec3(-v.x,.01,-v.z));
-            vec3 horizon=physicalWaveSpectrum?horizonLight(direction):skyRadiance(direction);
-            color=mix(color,horizon,distanceHaze*(physicalWaveSpectrum?1.:.94));
+          float peak=packet.x-.55*abs(packet.y);
+          float breaking=smoothstep(-.2,2.,peak);
+          vec2 excess=shortCrest-mix(vec2(.48,.45),vec2(.15,.085),breaking);
+          excess.y+=.28*max(0.,excess.x);
+          vec2 edge=max(vec2(.025),.65*fwidth(excess));
+          edge.y=max(edge.y,.27*smoothstep(.10,.85,windSpan));
+          vec2 crestCoverage=smoothstep(-edge,edge+.075,excess);
+          float cap=crestCoverage.x*crestCoverage.y*mix(.55,1.,breaking)*windDetail;
+          vec3 incident=submergedSky*ambient+solarIrradiance*(sunVisible*max(0.,dot(face,sunDirection))*.31831);
+          float specks=smoothstep(.65,3.25,facets.g);
+          cap*=mix(.035+.79*specks,.17+.60*crestCoverage.x*breaking,smoothstep(.04,.105,pixelArea));
+          float rollSlope=rms.y+.85*rms.x*max(0.,dot(v.xz,windDirection));
+          float lipProjection=1.+rollSlope/max(.001,max(0.,v.y)+.045*hiddenArea);
+          float activity=mix(.27*gust.x,1.,breaking)*mix(.16,1.,windLoss*windLoss);
+          float smallCap=smoothstep(.3,2.,pixelSpan)*min(.9,filteredLip*lipProjection*activity);
+          float individual=1.-smoothstep(250.,850.,pixelSpan),headCover=0.;
+          if(grazingWeight*individual>0.)headCover=individual*distantCrestCoverage(lipUV,lipX,lipY,major,minor,upPixels,.82*hiddenArea/max(.001,v.y));
+          float heads=min(.94,.9*headCover*mix(.70,1.,breaking)*sqrt(gust.x));
+          cap=max(cap,mix(smallCap,mix(.20*smallCap,1.,heads),grazingWeight));
+          color=mix(color,.65*incident,cap);
+          vec2 parcel=materialPoint-surfaceCurrent*oceanTime,washUV=(parcel-washArea.xy)*washArea.zw;
+          if(washArea.z>0.&&all(lessThan(abs(washUV-.5),vec2(.5)))){
+            vec2 du=dx*washArea.zw,dv=dy*washArea.zw;
+            vec2 wash=textureGrad(washMap,washUV,du,dv).rg;
+            if(wash.g>.002){
+              vec2 eddy=textureGrad(windSeaMap,parcel/17.+.003*oceanTime*windDirection,dx/17.,dy/17.).rg-.5;
+              vec2 swirl=vec2(-eddy.y,eddy.x),streak=parcel+1.8*swirl;
+              wash=textureGrad(washMap,washUV+.8*swirl*washArea.zw,du,dv).rg;
+              float folds=textureGrad(windSeaMap,streak/8.,dx/8.,dy/8.).b;
+              float pores=textureGrad(windSeaMap,streak*crossSea/1.7,dx*crossSea/1.7,dy*crossSea/1.7).g;
+              float strands=smoothstep(.30,.72,folds+.64*(pores-.5));
+              float foam=(1.-exp(-2.1*wash.r))*mix(.10+.10*wash.r,1.,strands);
+              color+=(1.-fresnel)*wash.g*incident*vec3(.055,.165,.18);
+              color=mix(color,.52*incident,foam);
+            }
           }
+          color=mix(horizonLight(-v),color,airTransmission(airDepth));
+          color=mix(color,submerged,immersed);
         }
         gl_FragColor = vec4(color,1.);
         #include <tonemapping_fragment>
@@ -1466,113 +1710,129 @@ function waterSurface(uniforms, reflection, submerged, piles, options, waveDefin
       }`,
   });
 
-  const offshore=options.fullScale,spokes=480;
-  const radii=[0];
-  if(offshore){
-    for(let i=1;i<=80;i++)radii.push(i*.4);
-    for(let i=1;i<=156;i++){
-      const u=(32/832)*((16000/16800)/(32/832))**(i/156);
-      radii.push(800*u/(1-u));
-    }
-  }
-  const geometry=new T.PlaneGeometry(2,2,offshore?spokes:192,offshore?radii.length-1:192);
-  geometry.rotateX(-Math.PI/2);
-  const positions=geometry.attributes.position,cells=new Float32Array(2*positions.count);
-  if(offshore){
-    for(let ring=0;ring<radii.length;ring++){
-      const r=radii[ring],dr=(radii[Math.min(ring+1,radii.length-1)]-radii[Math.max(ring-1,0)])*.5;
-      const chord=r===0?dr:2*r*Math.sin(Math.PI/spokes);
-      for(let j=0;j<=spokes;j++){
-        const i=ring*(spokes+1)+j,angle=j*2*Math.PI/spokes;
-        positions.setXYZ(i,r*Math.cos(angle),0,-r*Math.sin(angle));
-        cells[2*i]=dr;cells[2*i+1]=chord;
-      }
-    }
-  }else{
-    const spread=value=>3.8*value+700*value**9;
-    const cellWidth=value=>.5*(spread(Math.min(1,value+1/96))-spread(Math.max(-1,value-1/96)));
-    for(let i=0;i<positions.count;i++){
-      const x=positions.getX(i),z=positions.getZ(i);
-      cells[2*i]=cellWidth(x);cells[2*i+1]=cellWidth(z);
-      positions.setXYZ(i,spread(x),0,spread(z));
-    }
-  }
-  geometry.setAttribute('waveCell',new T.BufferAttribute(cells,2));
-  const surface = new T.Mesh(geometry, material);
+  const surface = new T.Mesh(undefined, material);
   surface.frustumCulled = false;
   surface.receiveShadow = true;
   surface.renderOrder = 3;
   return surface;
 }
 
-export async function createMarineEnvironment(scene, renderer, piles, options={}) {
-  const skyAzimuth=options.fullScale&&options.weather==='clear'?2.92:0;
-  const [{sky,indirectSky,lighting,skyDiffuse,skyIrradiance},windMap,segments]=await Promise.all([loadSky(options.weather,skyAzimuth),
-    options.fullScale?new T.TextureLoader().loadAsync('./assets/offshore/wind-sea.png'):null,
-    options.fullScale?new T.FileLoader().setResponseType('arraybuffer').loadAsync('./assets/offshore/wind-crest-segments.bin'):null]);
-  if(windMap){
-    windMap.flipY=false;
-    windMap.wrapS=windMap.wrapT=T.RepeatWrapping;
-    windMap.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
-    for(const map of [options.windMoments,options.foamParcels]){
-      map.wrapS=map.wrapT=T.RepeatWrapping;
-      map.magFilter=T.LinearFilter;map.minFilter=T.LinearMipmapLinearFilter;
-      map.anisotropy=windMap.anisotropy;
-    }
-  }
+function openSeaField(options,data){
+  const weather=options.seaWeather,field=openSpectrum(data,weather,options.depthM,options.seed);
+  const count=weather.spectrum.length;
+  const [[pile],[hull]]=options.submergedSites;
+  const inner=Math.max(10,2*options.pileRadiusM,options.workRadiusM);
+  const outer=inner+Math.min(34,.8*9.80665*weather.wavePeriodS**2/(2*Math.PI)),inverse=1/(outer**2-inner**2);
+  const ship=new T.Vector2(),local=options.waveBands.slice(0,count);
+  return {...field,count,
+    uniforms:{waterPile:{value:new T.Vector2(pile.x,pile.z)},waterHull:{value:ship},contactRadius2:{value:new T.Vector2(inner**2,inverse)}},
+    sample(p,time,surface){
+      ship.set(hull.x,hull.z);
+      let support=1,dsx=0,dsz=0;
+      function contact(x,z){
+        const dx=p.x-x,dz=p.z-z,u=T.MathUtils.clamp((dx*dx+dz*dz-inner**2)*inverse,0,1);
+        const s=u*u*(3-2*u),d=12*u*(1-u)*inverse*support;
+        dsx=s*dsx+d*dx;dsz=s*dsz+d*dz;support*=s;
+      }
+      contact(ship.x,ship.y);
+      contact(pile.x,pile.z);
+      if(support===0)return;
+      const angle=Math.PI/2*support,c=Math.cos(angle),s=Math.sin(angle),gain=c-1,gradient=Math.PI/2*s;
+      let gx=-surface.normal[0]/surface.normal[2],gz=surface.normal[1]/surface.normal[2];
+      for(const {kx,ky,omega,amplitude,phase} of local){
+        const a=kx*p.x-ky*p.z-omega*time+phase,sn=Math.sin(a),cs=Math.cos(a);
+        const h=amplitude*sn*(1+.32*cs),slope=gain*amplitude*(cs+.32*(1-2*sn*sn));
+        surface.elevationM+=gain*h;gx+=kx*slope-gradient*dsx*h;gz+=-ky*slope-gradient*dsz*h;
+      }
+      const open=field.sample(p,time),edge=Math.PI/2*c*open.x;
+      surface.elevationM+=s*open.x;gx+=s*open.y+edge*dsx;gz+=s*open.z+edge*dsz;
+      const norm=Math.hypot(gx,gz,1);surface.normal=[-gx/norm,gz/norm,1/norm];
+    }};
+}
+
+export function loadMarineAssets(){
+  return Promise.all([loadSky(),
+    new T.TextureLoader().loadAsync('./assets/offshore/wind-sea.png'),
+    fetch('./assets/offshore/hull-underlight.rgba8.zlib').then(r=>new Response(r.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()),
+    fetch('./assets/offshore/open-water-spectrum.u16').then(r=>r.arrayBuffer())]);
+}
+
+export function createMarineEnvironment(scene,renderer,piles,options,assets){
+  const [{sky,indirectSky,environment,lighting},windMap,hullVolume,spectralData]=assets;
+  const hullUnderlight=new T.Data3DTexture(new Uint8Array(hullVolume),80,48,80);
+  let mediumTurbidity;
+  hullUnderlight.format=T.RGBAFormat;
+  hullUnderlight.minFilter=hullUnderlight.magFilter=T.LinearFilter;
+  hullUnderlight.needsUpdate=true;
+  windMap.flipY=false;
+  windMap.wrapS=windMap.wrapT=T.RepeatWrapping;
+  windMap.anisotropy=Math.min(8,renderer.capabilities.getMaxAnisotropy());
+  const windMoments=options.windMoments;
+  windMoments.wrapS=windMoments.wrapT=T.RepeatWrapping;
+  windMoments.magFilter=T.LinearFilter;windMoments.minFilter=T.LinearMipmapLinearFilter;
+  windMoments.anisotropy=windMap.anisotropy;
   sunDirection.fromArray(lighting.sunDirection).applyAxisAngle(new T.Vector3(0,1,0),skyAzimuth).normalize();
   sunRight.set(sunDirection.z,0,-sunDirection.x).normalize();
   sunUp.crossVectors(sunDirection,sunRight);
   const hdrTargets = renderer.extensions.has('EXT_color_buffer_float');
   if (hdrTargets) {
-    const filter = new T.PMREMGenerator(renderer);
-    scene.environment = filter.fromEquirectangular(indirectSky).texture;
+    scene.environment = environment;
     scene.environmentIntensity = lighting.radianceScale;
     scene.environmentRotation.y=skyAzimuth;
-    filter.dispose();
   }
-  const physicalSpectrum=options.waveBands??[{kx:0,ky:0,omega:0,amplitude:0,phase:0}];
-  const peakOmega=options.fullScale?2*Math.PI/options.seaWeather.wavePeriodS:0;
+  const physicalSpectrum=options.waveBands;
+  const openField=openSeaField(options,new Uint16Array(spectralData)),spectrum=physicalSpectrum.concat(openField.bands);
+  const peakOmega=2*Math.PI/options.seaWeather.wavePeriodS;
   const peak=physicalSpectrum.reduce((best,b,i)=>Math.abs(b.omega-peakOmega)<Math.abs(physicalSpectrum[best].omega-peakOmega)?i:best,0);
-  const waveDefines={WAVE_COUNT:physicalSpectrum.length,PEAK_BAND:peak,physicalWaveSpectrum:Boolean(options.fullScale),PILE_DIFFRACTION:options.pileDiffraction?1:0};
-  const crestLimit=physicalSpectrum.reduce((sum,band)=>sum+1.16*band.amplitude,0)+(options.pileDiffraction?.crestBoundM??0);
-  const windSpeed=options.fullScale?options.seaWeather.windSpeed10mMps*1.25**.11:0;
-  const windStrength=Math.sqrt(windSpeed/5.5),peakWave=physicalSpectrum[peak],current=options.seaWeather?.currentMps??[0,0];
-  const from=(options.fullScale?options.seaWeather.windFromDeg:0)*Math.PI/180;
+  const waveDefines={WAVE_COUNT:physicalSpectrum.length,PEAK_BAND:peak,PILE_DIFFRACTION:options.pileDiffraction?1:0};
+  if(options.quality==='reference')waveDefines.SUBSEA_REFERENCE=1;
+  function surfaceBound(measure){
+    const sum=bands=>bands.reduce((s,b)=>s+measure(b),0);
+    return sum(physicalSpectrum.slice(openField.count))+Math.hypot(sum(physicalSpectrum.slice(0,openField.count)),sum(openField.bands));
+  }
+  const crestLimit=surfaceBound(b=>1.16*b.amplitude)+(options.pileDiffraction?.crestBoundM??0);
+  const contactCrest=physicalSpectrum.reduce((h,b)=>h+1.16*b.amplitude,options.pileDiffraction?.crestBoundM??0);
+  const highestCapture=options.seaWeather.tideM+Math.abs(options.seaWeather.tideAmplitudeM)+contactCrest+.035;
+  options.coat.maxSeaHeight=highestCapture;
+  const partBounds=new T.Box3();
+  options.landing.updateWorldMatrix(true,true);
+  for(const part of options.landing.getObjectsByProperty('isMesh',true)){
+    if(partBounds.setFromObject(part).min.y>highestCapture)part.layers.set(3);
+  }
+  const windSpeed=options.seaWeather.windSpeed10mMps*1.25**.11;
+  const peakWave=physicalSpectrum[peak],current=options.seaWeather.currentMps;
+  const from=options.seaWeather.windFromDeg*Math.PI/180;
   const windDirection=new T.Vector2(-Math.sin(from),Math.cos(from));
   const towardSun=new T.Vector2(sunDirection.x,sunDirection.z).normalize();
   const transmittedSine=Math.hypot(sunDirection.x,sunDirection.z)/1.333;
   const lightReach=new T.Vector2(1.8*transmittedSine/Math.sqrt(1-transmittedSine**2),.9/Math.max(.06,Math.hypot(peakWave.kx,peakWave.ky)));
-  const sunSteps=physicalSpectrum.map(({kx,ky})=>{
+  const sunSteps=spectrum.map(({kx,ky})=>{
     const k=kx*towardSun.x-ky*towardSun.y,a=k*lightReach.x,b=k*lightReach.y;
     return new T.Vector4(Math.cos(a)-1,Math.sin(a),Math.cos(b)-1,Math.sin(b));
   });
-  const packetWeights=physicalSpectrum.map(({kx,ky,omega,amplitude})=>{
+  const packetWeights=spectrum.map(({kx,ky,omega,amplitude})=>{
     const k=Math.hypot(kx,ky),along=kx*windDirection.x-ky*windDirection.y;
     const alignment=k>0?Math.max(0,along/k):0;
     const steepness=amplitude*k*(1-T.MathUtils.smoothstep(omega,1.6*peakOmega,2.7*peakOmega));
-    const primary=alignment**4;
-    const airProjection=kx*sunDirection.x-ky*sunDirection.z;
-    const mu=Math.sqrt(1-transmittedSine**2);
-    const focus=1.8*(1.-sunDirection.y/(1.333*mu))*(k*k+(airProjection/(1.333*mu))**2)*Math.exp(-.5*(.85*k)**2);
-    return new T.Vector3(steepness*primary,steepness*(1-primary),amplitude*focus);
+    return steepness*alignment**4;
   });
-  const rms=axis=>Math.SQRT1_2*Math.hypot(...packetWeights.map(w=>w[axis]))||1;
-  const packetRms=new T.Vector3(rms('x'),rms('y'),1);
-  const whitecapFraction=3.84e-6*(options.seaWeather?.windSpeed10mMps??0)**3.41;
-  const film=windMap?foamFilmTexture(windMap):null,parcels=options.foamParcels??null;
-  const foamCoverageTarget=windMap?bakeFoamCoverage(renderer,windMap,options.windMoments,parcels,windStrength,
-    peakWave.amplitude*Math.hypot(peakWave.kx,peakWave.ky),
-    peakWave.omega-peakWave.kx*current[0]-peakWave.ky*current[1],
-    peakWave.kx*windDirection.x-peakWave.ky*windDirection.y,hdrTargets):null;
-  const shortWaveVariance=physicalSpectrum.reduce((sum,b)=>b.omega>=Math.PI ? sum+.5*(1+.16**2)*b.amplitude**2 : sum,0);
+  const packetRms=Math.SQRT1_2*Math.hypot(...packetWeights.slice(0,physicalSpectrum.length))||1;
+  const visibleSlopes=visibleSlopeTable(windMoments);
+  const profiles=waveProfiles(renderer,openField,packetRms,
+    sunSteps.slice(physicalSpectrum.length),packetWeights.slice(physicalSpectrum.length),visibleSlopes);
+  Object.assign(openField.uniforms,profiles.uniforms,{profileWindDir:{value:windDirection}});
   const shortVariance=new T.Vector2(.00316*windSpeed,.003+.00192*windSpeed);
-  const orbitalFactors=physicalSpectrum.map(({kx,ky,amplitude,orbit,harmonicOrbit})=>{
+  const openVariance=shortVariance.clone();
+  const orbitalFactors=spectrum.map(({kx,ky,amplitude,orbit,harmonicOrbit},i)=>{
     const x=kx*windDirection.x-ky*windDirection.y,y=-kx*windDirection.y-ky*windDirection.x;
     const sx=Math.SQRT1_2*amplitude*x,sy=Math.SQRT1_2*amplitude*y;
-    shortVariance.x-=1.1024*sx*sx;shortVariance.y-=1.1024*sy*sy;
+    if(i<physicalSpectrum.length){shortVariance.x-=1.1024*sx*sx;shortVariance.y-=1.1024*sy*sy;}
+    if(i>=openField.count){openVariance.x-=1.1024*sx*sx;openVariance.y-=1.1024*sy*sy;}
     return new T.Vector4(orbit,harmonicOrbit,sx,sy);
   });
+  openField.uniforms.shortWaveResidual={value:new T.Vector4(shortVariance.x,shortVariance.y,openVariance.x-shortVariance.x,openVariance.y-shortVariance.y)};
+  const openRms=Math.SQRT1_2*Math.hypot(...packetWeights.slice(openField.count))||1;
+  openField.uniforms.packetRatio={value:(openRms/packetRms)**2-1};
   let pileDiffractionMap=null;
   const scatterUniforms={};
   if(options.pileDiffraction){
@@ -1607,69 +1867,267 @@ export async function createMarineEnvironment(scene, renderer, piles, options={}
     pileDiffractionMap.colorSpace=T.NoColorSpace;
     pileDiffractionMap.needsUpdate=true;
   }
+  const vesselExtent=options.workRadiusM,vesselLens=new T.OrthographicCamera(-vesselExtent,vesselExtent,vesselExtent,-vesselExtent,.1,vesselExtent*(3.+1./sunDirection.y));
+  vesselLens.layers.set(5);
+  const vesselTarget=new T.WebGLRenderTarget(768,768,{format:T.RedFormat,depthTexture:new T.DepthTexture(768,768,T.UnsignedIntType)});
+  const vesselPass=new T.MeshDepthMaterial({side:T.DoubleSide,colorWrite:false});
+  const penumbra=new T.WebGLRenderTarget(256,256,{format:T.RGFormat,type:hdrTargets?T.HalfFloatType:T.UnsignedByteType,depthBuffer:false,
+    minFilter:T.LinearMipmapLinearFilter,generateMipmaps:true,anisotropy:windMap.anisotropy});
+  const shadowFilter=new T.Scene(),filterQuad=new T.Mesh(new T.PlaneGeometry(2,2),new T.ShaderMaterial({
+    uniforms:{vesselDepth:{value:vesselTarget.depthTexture}},depthTest:false,depthWrite:false,
+    vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+    fragmentShader:`uniform sampler2D vesselDepth;
+      void main(){
+        ivec2 p=3*ivec2(gl_FragCoord.xy);vec2 moments=vec2(0.);
+        for(int y=0;y<3;y++)for(int x=0;x<3;x++){
+          float z=texelFetch(vesselDepth,p+ivec2(x,y),0).r;
+          if(z<1.)moments+=vec2(1.,z);
+        }
+        gl_FragColor=vec4(moments/9.,0.,1.);
+      }`}));
+  filterQuad.frustumCulled=false;filterQuad.layers.enableAll();shadowFilter.add(filterQuad);
+  let shadowFilterDirty=true;
+  const mu=sunDirection.y,waterMu=Math.sqrt(1.-transmittedSine**2);
+  const transmission=1.-.5*(((mu-1.333*waterMu)/(mu+1.333*waterMu))**2+((1.333*mu-waterMu)/(1.333*mu+waterMu))**2);
+  const windField=windFieldMap(renderer,windMap);
   const uniforms = {
-    skyDiffuse:{value:skyDiffuse},
-    skyIrradiance:{value:skyIrradiance},
-    lightReach:{value:lightReach},sunSteps:{value:sunSteps},
+    vesselDepth:{value:vesselTarget.depthTexture},vesselShadowMatrix:{value:new T.Matrix4()},
+    vesselPenumbra:{value:penumbra.texture},shadowFootprint:{value:new T.Vector2()},solarFootprint:{value:0},
+    hullUnderlight:{value:hullUnderlight},lightPile:{value:new T.Vector4()},
+    submergedSun:{value:new T.Vector3(sunDirection.x/1.333,waterMu,sunDirection.z/1.333)},
+    submergedBeam:{value:new T.Vector3(...lighting.sunIrradiance).multiplyScalar(mu*transmission/Math.PI)},
+    submergedSky:{value:new T.Vector3(...lighting.skyDiffuse).multiplyScalar(.934)},waterBack:{value:new T.Vector3()},waterScatter:{value:new T.Vector3()},
+    waterSight:{value:null},sightSize:{value:new T.Vector4()},sightLogRange:{value:1},sightColor:{value:0},
+    lightReach:{value:lightReach},sunSteps:{value:sunSteps.slice(0,physicalSpectrum.length)},
     skyMap: {value: sky},
     indirectSkyMap: {value: indirectSky},
-    windSeaMap:{value:windMap},
-    foamFilmMap:{value:film},
-    foamParcelMap:{value:parcels},
-    foamCoverageMap:{value:foamCoverageTarget?.texture??null},
+    windSeaMap:{value:windMap},windField:{value:windField.texture},
+    washMap:{value:null},washArea:{value:new T.Vector4(0,0,0,0)},
     pileDiffractionMap:{value:pileDiffractionMap},...scatterUniforms,
-    windMoments:{value:options.windMoments??null},
-    windStrength:{value:windStrength},
-    packetWeights:{value:packetWeights.map(w=>w.divide(packetRms))},
-    breakingGroup:{value:new T.Vector2(-2*Math.log(T.MathUtils.clamp(9*whitecapFraction,1e-8,.8)),whitecapFraction)},
-    windCrestHeight:{value:4*Math.sqrt(shortWaveVariance)},
-    shoulderCos:{value:physicalSpectrum.map(b=>Math.cos(1.62*(b.kx*windDirection.x-b.ky*windDirection.y)))},
+    windMoments:{value:windMoments},
+    ...openField.uniforms,visibleSlopes:{value:visibleSlopes},
+    packetWeights:{value:packetWeights.slice(0,physicalSpectrum.length).map(w=>w/packetRms)},
     windDirection:{value:windDirection},
     windRms:{value:new T.Vector2(Math.sqrt(Math.max(.0001,shortVariance.x)),Math.sqrt(Math.max(.0001,shortVariance.y)))},
-    surfaceCurrent:{value:options.fullScale?new T.Vector2(options.seaWeather.currentMps[0],-options.seaWeather.currentMps[1]):new T.Vector2()},
-    skyAzimuth:{value:skyAzimuth},
-    marineExtinction:{value:0},
+    surfaceCurrent:{value:new T.Vector2(current[0],-current[1])},
+    skyAzimuth:{value:skyAzimuth},skyHorizonDip:{value:0},
+    marineExtinction:{value:new T.Vector2()},
+    waterDiffuse:{value:new T.Vector3()},waterBeam:{value:new T.Vector3()},wetExposure:{value:1},
+    lensPlane:{value:new T.Vector4()},lensNear:{value:0},portSurface:{value:new T.Vector4()},
     skyRadianceScale: {value: lighting.radianceScale},
     sunDirection: {value: sunDirection},
     solarIrradiance: {value: new T.Vector3(...lighting.sunIrradiance)},
     oceanTime: {value: 0},
     physicalBands: {value: physicalSpectrum.map(b=>new T.Vector4(b.kx,-b.ky,b.omega,b.amplitude))},
     physicalPhases: {value: physicalSpectrum.map(b=>b.phase)},
-    orbitalFactors:{value:orbitalFactors},
+    orbitalFactors:{value:orbitalFactors.slice(0,physicalSpectrum.length)},
     turbidity: {value: .27},
     waterLevel: {value: 0},
     cameraWaterline: {value: 0},
-    horizonHazeDistance: {value: options.fullScale ? 8000 : 620},
   };
+  const sightMaps=[0,1].map(()=>new T.WebGLRenderTarget(8,4,{depthBuffer:false,type:hdrTargets?T.HalfFloatType:T.UnsignedByteType}));
+  const sightScene=new T.Scene(),sightProjection=new T.Vector4(),sightClip=new T.Vector2();
+  const sightQuad=new T.Mesh(filterQuad.geometry,new T.ShaderMaterial({uniforms:{...uniforms,sightProjection:{value:sightProjection},sightClip:{value:sightClip}},
+    depthTest:false,depthWrite:false,vertexShader:filterQuad.material.vertexShader,
+    fragmentShader:`uniform vec3 sunDirection;uniform float cameraWaterline,waterLevel;uniform vec4 portSurface,sightProjection;uniform vec2 sightClip;
+      ${horizonGLSL}
+      ${subseaGLSL}
+      void main(){
+        vec2 pixel=floor(gl_FragCoord.xy),tile=floor(pixel/sightSize.xy);
+        vec2 ndc=2.*mod(pixel,sightSize.xy)/(sightSize.xy-1.)-1.;
+        vec3 ray=normalize(vec3((ndc+sightProjection.zw)/sightProjection.xy,-1.)*mat3(viewMatrix));
+        float slice=tile.x+8.*tile.y,previous=exp2(max(0.,slice-1.)/sightLogRange)-1.;
+        float up=ray.y-sightClip.y;
+        bool dry=lensPlane.w==.5&&dot(ray,lensPlane.xyz)>.001+length(lensPlane.xyz)*sightClip.y;
+        if(dry||slice==0.&&sightColor>.5||up>0.&&previous*up>sightClip.x){
+          gl_FragColor=vec4(1.-sightColor);return;
+        }
+        float range=exp2(slice/sightLogRange)-1.;
+        vec3 delta=ray*range;
+        float d0=max(0.,cameraWaterline-cameraPosition.y);
+        float wave=(cameraWaterline-waterLevel+dot(portSurface.xy,delta.xz))*exp(-.035*dot(delta.xz,delta.xz));
+        float d1=max(0.,waterLevel+wave-cameraPosition.y-delta.y);
+        vec3 beam=beamIntegral(d0,d1,range);
+        vec4 vis=pathVisibility(cameraPosition,ray,d0,d1,range,beam);
+        gl_FragColor=sightColor>.5?vec4(waterRadiance(ray,d0,d1,range,vis,beam),1.):vis;
+      }`}));
+  sightQuad.frustumCulled=false;sightQuad.layers.enableAll();sightScene.add(sightQuad);
+  const finishes=new Set(options.vesselMaterials);
+  scene.traverse(object=>{if(object.isMesh && object.material.fog)finishes.add(object.material);});
+  const surfaceKeys=Array.from(finishes,finish=>finish.customProgramCacheKey());
+  function selectPort(){
+    const dry=uniforms.lensPlane.value.w===0;
+    if(this.defines.DRY_PORT!==dry){this.defines.DRY_PORT=dry;this.needsUpdate=true;}
+  }
+  for(const finish of finishes){
+    finish.defines={...finish.defines,DRY_PORT:true};
+    finish.onBeforeRender=selectPort;
+    const surfaceShader=finish.onBeforeCompile,programKey='marine/'+options.quality+'/'+surfaceKeys.indexOf(finish.customProgramCacheKey());
+    finish.customProgramCacheKey=()=>programKey;
+    finish.onBeforeCompile=shader=>{
+      surfaceShader.call(finish,shader,renderer);
+      if(options.quality==='reference')shader.defines.SUBSEA_REFERENCE=1;
+      for(const key of ['indirectSkyMap','skyRadianceScale','skyAzimuth','marineExtinction','vesselDepth','vesselShadowMatrix','vesselPenumbra','shadowFootprint','lensPlane','portSurface','sunDirection','solarIrradiance','cameraWaterline','waterLevel','waterDiffuse','waterBeam','wetExposure','hullUnderlight','lightPile','submergedSun','submergedBeam','submergedSky','waterBack','waterScatter','waterSight','sightSize','sightLogRange','sightColor'])shader.uniforms[key]=uniforms[key];
+      shader.vertexShader=earthCurveGLSL+airColumnGLSL+'varying float airDepth;varying vec3 marineRay,vesselShadowPoint;uniform mat4 vesselShadowMatrix;\n'+shader.vertexShader.replace('#include <fog_vertex>',
+        '#include <fog_vertex>\nmarineRay=(vec4(mvPosition.xyz,0.)*viewMatrix).xyz;airDepth=airColumn(marineRay);gl_Position-=projectionMatrix*viewMatrix[1]*earthDrop(marineRay.xz);vesselShadowPoint=(vesselShadowMatrix*vec4(marineRay+cameraPosition,1.)).xyz*.5+.5;');
+      shader.fragmentShader=horizonGLSL+vesselShadowGLSL+'\nuniform float cameraWaterline,waterLevel;uniform vec4 portSurface;uniform vec3 sunDirection,solarIrradiance;varying float airDepth;varying vec3 marineRay,vesselShadowPoint;\n'+subseaGLSL+shader.fragmentShader
+        .replace('#include <shadowmap_pars_fragment>',receiverShadows)
+        .replace('#include <tonemapping_fragment>',`float range2=dot(marineRay,marineRay),portCover=portWetness(marineRay);
+          vec3 surfaceRadiance=gl_FragColor.rgb;
+          if(portCover<1.&&airDepth>.0001)gl_FragColor.rgb=mix(horizonLight(marineRay),surfaceRadiance,airTransmission(airDepth));
+          if(portCover>0.){
+            vec3 point=cameraPosition+marineRay;
+            float depth=max(0.,cameraWaterline-cameraPosition.y);
+            float localWave=(cameraWaterline-waterLevel+dot(portSurface.xy,marineRay.xz))*exp(-.035*dot(marineRay.xz,marineRay.xz));
+            float objectDepth=max(0.,waterLevel+localWave-point.y);
+            float openSky=.16+.84*waterSky(point,objectDepth),range=sqrt(range2);
+            vec3 ambient=exp(-waterDiffuse*objectDepth)*openSky,lit=surfaceRadiance*ambient,transmission=exp(-range*waterBeam);
+            #ifdef STANDARD
+              vec3 direct=reflectedLight.directDiffuse+reflectedLight.directSpecular;
+              float up=(normal*mat3(viewMatrix)).y;
+              vec3 fill=material.diffuseColor*solarIrradiance*(.12*sunDirection.y*(.53+.47*up));
+              vec3 beam=exp(-waterBeam*objectDepth/submergedSun.y);
+              float sunlit=0.;
+              vec3 peak=wetExposure*direct*beam*transmission;
+              if(max(peak.r,max(peak.g,peak.b))>.00006&&pileShadowRun(point,vec3(0.),objectDepth,objectDepth).y==0.)
+                sunlit=hullSun(objectDepth,waterShadowCoord(point,objectDepth),vec2(0.));
+              lit+=fill*(ambient-openSky*beam)+direct*(beam*sunlit-ambient);
+            #endif
+            vec3 scatter=portVolume(marineRay/range,depth,objectDepth,range);
+            gl_FragColor.rgb=mix(gl_FragColor.rgb,wetExposure*(scatter+lit*transmission),portCover);
+          }
+          #include <tonemapping_fragment>`)
+        .replace('#include <fog_fragment>','');
+    };
+  }
   const type = hdrTargets ? T.HalfFloatType : T.UnsignedByteType;
   const reflectionOptions = {type, generateMipmaps: true, minFilter: T.LinearMipmapLinearFilter};
-  const reflection = new T.WebGLRenderTarget(1, 1, reflectionOptions);
-  const bowReflection = new T.WebGLRenderTarget(1, 1, reflectionOptions);
-  const submerged = new T.WebGLRenderTarget(1, 1, {type, depthTexture: new T.DepthTexture(1,1)});
-  const bowSubmerged = new T.WebGLRenderTarget(1, 1, {type, depthTexture: new T.DepthTexture(1,1)});
+  const reflection = new T.WebGLRenderTarget(1, 1, {...reflectionOptions,depthTexture:new T.DepthTexture(1,1)});
+  const bowReflection = new T.WebGLRenderTarget(1, 1, {...reflectionOptions,depthTexture:new T.DepthTexture(1,1)});
+  reflection.texture.anisotropy=bowReflection.texture.anisotropy=8;
+  const submerged = new T.WebGLRenderTarget(1, 1, {...reflectionOptions,depthTexture:new T.DepthTexture(1,1)});
+  const bowSubmerged = new T.WebGLRenderTarget(1, 1, {...reflectionOptions,depthTexture:new T.DepthTexture(1,1)});
+  const boundaryMaps=[reflection,bowReflection].map(()=>new T.WebGLRenderTarget(3,2,{type,depthTexture:new T.DepthTexture(3,2)}));
+  for(const map of boundaryMaps)map.scissorTest=true;
+  const boundaryLens=new T.PerspectiveCamera(90,1,.10,20000);
+  boundaryLens.layers.enable(1);boundaryLens.layers.enable(3);
+  const axes=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].map(a=>new T.Vector3(...a));
+  const fixedBounds=[options.landing,...options.shadowSite.children.filter(o=>o.name!=='yaw')].map(o=>new T.Box3().setFromObject(o));
+  const movingObjects=[options.shadowSite.getObjectByName('yaw'),...options.movingObjects];
+  const movingBounds=movingObjects.map(o=>o===options.movingObjects[0]?options.vesselBounds:new T.Box3());
+  const sceneBounds=fixedBounds.concat(movingBounds);
+  const faceBounds=new T.Box3(),wetArea=new T.Box3(),captureArea=new T.Box3(),viewBounds=[],viewAxis=new T.Vector3(),extent=new T.Vector3(),toBox=new T.Vector3();
   const mirror = new T.PerspectiveCamera();
+  mirror.layers.enable(1);mirror.layers.enable(3);
   const reflectClip = new T.Plane(new T.Vector3(0,1,0));
   const reflectPlanes = [reflectClip];
   const submergedClip = new T.Plane(new T.Vector3(0,-1,0));
   const submergedPlanes = [submergedClip];
-  const mirrorAim = new T.Vector3();
-  const dome = skyDome(uniforms);
-  if(options.fullScale)dome.renderOrder=4;
-  const sea = waterSurface(uniforms, reflection, submerged, piles, options, waveDefines);
-  const seaUniforms = sea.material.uniforms;
-  if(options.fullScale)sea.material.defines={...waveDefines,WATER_GRID_WIDTH:sea.geometry.parameters.widthSegments+1};
-  const updateGrid=options.fullScale?cacheWaterGrid(renderer,sea):null;
-  let spill,bowViewHeight;
-  if(segments){
-    const orbit=physicalSpectrum.reduce((sum,b)=>sum+b.amplitude*Math.hypot(b.kx,b.ky)*(b.orbit+b.harmonicOrbit),0);
-    spill=crestSpill(new Uint16Array(segments),sea,waveDefines,(windWarpMargin+Math.hypot(2.3+orbit+(options.pileDiffraction?.orbitBoundM??0),1.+crestLimit)).toFixed(3));
-    sea.add(spill);
+  const mirrorAim = new T.Vector3(),portNormal=new T.Vector3(),portAxis=new T.Vector3(),clearColor=new T.Color();
+  const coat=options.coat,boat=coat.frame,deckClip=new T.Plane(),deckPlanes=[deckClip];
+  const deckMaps=[0,1].map(()=>new T.WebGLRenderTarget(1,1,reflectionOptions));
+  const deckFrames=deckMaps.map(()=>({matrix:new T.Matrix4(),rotor:new T.Box2(),pose:-1,time:-Infinity}));
+  const blades=options.shadowSite.getObjectByName('rotor').getObjectsByProperty('isMesh',true);
+  const deckFrustum=new T.Frustum();
+  const dirty=new T.Box2(),corner=new T.Vector4();
+  const deckCorners=[0,1,2,3].map(()=>new T.Vector3()),rect=new T.Box2(),pixel=new T.Vector2(),crop=new T.Matrix4();
+  let deckFocal;
+  function refreshDeck(onboard,time){
+    const frame=deckFrames[+onboard],map=deckMaps[+onboard],matrix=coat.matrix.value;
+    let reuse=frame.pose===coat.pose&&frame.width===map.width&&frame.height===map.height&&frame.matrix.equals(matrix);
+    if(reuse&&time===frame.seen)return false;
+    frame.seen=time;reuse&&=time-frame.time<(sun.visible?1/30:.1)-1e-6;
+    rect.makeEmpty();
+    for(const o of blades){
+      const box=o.geometry.boundingBox;
+      deckFrustum.setFromProjectionMatrix(crop.multiplyMatrices(matrix,o.matrixWorld));
+      if(!deckFrustum.intersectsBox(box))continue;
+      for(let j=0;j<8;j++){
+        corner.set((j&1?box.max:box.min).x,(j&2?box.max:box.min).y,(j&4?box.max:box.min).z,1.).applyMatrix4(crop);
+        if(corner.w<mirror.near){rect.min.set(0,0);rect.max.set(1,1);break;}
+        rect.expandByPoint(pixel.set(.5+.5*corner.x/corner.w,.5+.5*corner.y/corner.w));
+      }
+    }
+    dirty.copy(frame.rotor).union(rect);frame.rotor.copy(rect);
+    map.scissorTest=reuse;
+    if(reuse){
+      const w=map.width,h=map.height,l=Math.max(0,Math.floor(dirty.min.x*w)-1),r=Math.min(w,Math.ceil(dirty.max.x*w)+1);
+      const b=Math.max(0,Math.floor(dirty.min.y*h)-1),t=Math.min(h,Math.ceil(dirty.max.y*h)+1);
+      if(r<=l||t<=b)return false;
+      map.viewport.set(l,b,r-l,t-b);map.scissor.copy(map.viewport);
+      mirror.projectionMatrix.premultiply(crop.set(w/(r-l),0,0,(w-r-l)/(r-l),0,h/(t-b),0,(h-t-b)/(t-b),0,0,1,0,0,0,0,1));
+      mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert();
+    }else{
+      map.viewport.set(0,0,map.width,map.height);
+      frame.matrix.copy(matrix);frame.pose=coat.pose;frame.time=time;frame.width=map.width;frame.height=map.height;
+    }
+    return true;
   }
+  function reflectCamera(camera,plane){
+    mirror.position.copy(camera.position).addScaledVector(plane.normal,-2*plane.distanceToPoint(camera.position));
+    mirror.up.set(0,1,0).applyQuaternion(camera.quaternion).reflect(plane.normal);
+    mirror.lookAt(camera.getWorldDirection(mirrorAim).reflect(plane.normal).add(mirror.position));
+    mirror.projectionMatrix.copy(camera.projectionMatrix);mirror.projectionMatrixInverse.copy(camera.projectionMatrixInverse);
+    mirror.near=camera.near;mirror.far=camera.far;mirror.updateMatrixWorld();
+  }
+  function prepareDeck(camera,height,onboard){
+    const normal=deckClip.normal.setFromMatrixColumn(boat.matrixWorld,1).normalize();
+    deckClip.constant=-normal.dot(portAxis.copy(coat.rim[0]).applyMatrix4(boat.matrixWorld));
+    if(deckClip.distanceToPoint(camera.position)<=0)return false;
+    reflectCamera(camera,deckClip);
+    crop.multiplyMatrices(mirror.matrixWorldInverse,boat.matrixWorld);
+    const p=mirror.projectionMatrix.elements;
+    coat.rim.forEach((corner,i)=>deckCorners[i].copy(corner).applyMatrix4(crop));
+    rect.makeEmpty();
+    const include=v=>rect.expandByPoint(pixel.set(.5-.5*(p[0]*v.x/v.z+p[8]),.5-.5*(p[5]*v.y/v.z+p[9])));
+    for(let i=0;i<4;i++){
+      const a=deckCorners[i],b=deckCorners[(i+1)%4];
+      if(a.z<=-mirror.near)include(a);
+      if((a.z<-mirror.near)!==(b.z<-mirror.near))include(portAxis.lerpVectors(a,b,(-mirror.near-a.z)/(b.z-a.z)));
+    }
+    const w=height*camera.aspect,l=Math.max(0,rect.min.x),r=Math.min(1,rect.max.x),b=Math.max(0,rect.min.y),t=Math.min(1,rect.max.y);
+    if((r-l)*w<4||(t-b)*height<4)return false;
+    const sx=1/(r-l),sy=1/(t-b);
+    mirror.projectionMatrix.premultiply(crop.set(sx,0,0,(1-r-l)*sx,0,sy,0,(1-t-b)*sy,0,0,1,0,0,0,0,1));
+    mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert();
+    coat.matrix.value.multiplyMatrices(mirror.projectionMatrix,mirror.matrixWorldInverse);
+    coat.plane.value.set(normal.x,normal.y,normal.z,deckClip.constant);
+    deckClip.constant-=.014;
+    const map=deckMaps[+onboard],focalLimit=coat.wetDeck?240:4/.36**2;
+    const size=(px,fov)=>T.MathUtils.ceilPowerOfTwo(Math.min(.35*px,2*focalLimit/fov,512));
+    map.setSize(Math.max(1,size(w/sx,p[0])),Math.max(1,size(height/sy,p[5])));
+    deckFocal=.5*map.height*p[5];
+    return true;
+  }
+  const refractionFrustum=new T.Frustum(),refractionView=new T.Matrix4(),wetBounds=new T.Sphere();
+  const dome = skyDome(uniforms,waveDefines);
+  dome.renderOrder=4;
+  const surfaceDefines={...waveDefines,CONTACT_BANDS:openField.count,
+    ...profiles.defines};
+  const frameBands=options.quality==='optimized'&&physicalSpectrum.map(b=>new T.Vector4(b.kx,-b.ky,b.phase,b.amplitude));
+  let waveFrameTime;
+  if(frameBands){
+    surfaceDefines.FRAME_SPECTRUM=1;uniforms.frameBands={value:frameBands};
+  }
+  const sea = waterSurface(uniforms, reflection, submerged, piles, options, surfaceDefines);
+  const seaUniforms = sea.material.uniforms;
+  const orbit=surfaceBound(b=>b.amplitude*Math.hypot(b.kx,b.ky)*(b.orbit+b.harmonicOrbit));
+  const orbitBound=orbit+(options.pileDiffraction?.orbitBoundM??0);
+  const vertical=1.+crestLimit,displacement=Number(Math.hypot(2.3+orbitBound,vertical).toFixed(3));
+  const updateGrid=cacheWaterGrid(renderer,sea,displacement,vertical,orbitBound,options.quality==='optimized');
+  const waterMaterial=sea.material;
+  const sides=[0,.5,1].map(cover=>cover===.5?waterMaterial:new T.ShaderMaterial({
+    name:waterMaterial.name,defines:{...waterMaterial.defines,WATER_PORT:cover},uniforms:seaUniforms,
+    vertexShader:waterMaterial.vertexShader,fragmentShader:waterMaterial.fragmentShader,
+    lights:true,side:cover===0?T.FrontSide:T.BackSide,forceSinglePass:true
+  }));
+  sea.material=sides[0];
+  let bowViewHeight;
   const fill = new T.HemisphereLight(0xd9e8ff,0x24384c,hdrTargets ? 0 : 1.10);
-  const energy = Math.max(...lighting.sunIrradiance);
-  const sun = new T.DirectionalLight(new T.Color(...lighting.sunIrradiance.map(value => value/energy)),energy);
+  const sun=new T.DirectionalLight(new T.Color(...lighting.sunIrradiance));
+  renderer.shadowMap.enabled=sun.visible=uniforms.solarIrradiance.value.lengthSq()>0;
   sun.castShadow = true;
-  const shadowResolution=options.fullScale&&options.quality==='optimized'?2048:shadowSize;
+  const shadowResolution=options.quality==='optimized'?2048:shadowSize;
   sun.shadow.mapSize.set(shadowResolution, shadowResolution);
   sun.shadow.camera.near = .5;
   sun.shadow.camera.far = 70;
@@ -1679,117 +2137,179 @@ export async function createMarineEnvironment(scene, renderer, piles, options={}
   sun.shadow.intensity = 1;
   scene.add(dome, sea, fill, sun, sun.target);
   scene.fog = new T.FogExp2(airColor, .003);
+  renderer.compile(sea,options.camera,scene);
   const lightBasis=new T.Matrix4().makeBasis(sunRight,sunUp,sunDirection),toLight=lightBasis.clone().transpose();
-  const siteBounds=new T.Box3(),shadowBounds=new T.Box3(),boatLight=new T.Vector3();
-  if(options.fullScale){
-    const hub=options.shadowSite.getObjectByName('rotor').getWorldPosition(new T.Vector3()).applyMatrix4(toLight);
-    siteBounds.setFromObject(options.shadowSite).applyMatrix4(toLight);
-    siteBounds.union(new T.Box3().setFromCenterAndSize(hub,new T.Vector3(240,240,240)));
+  const siteBounds=new T.Box3(),shadowBounds=new T.Box3(),vesselBounds=new T.Box3(),boatLight=new T.Vector3();
+  const hub=options.shadowSite.getObjectByName('rotor').getWorldPosition(new T.Vector3()).applyMatrix4(toLight);
+  siteBounds.setFromObject(options.shadowSite).applyMatrix4(toLight);
+  siteBounds.union(new T.Box3().setFromCenterAndSize(hub,new T.Vector3().setScalar(240*options.shadowSite.scale.x)));
+  function drawBoundary(camera,onboard,height,tide,reach,straddling){
+    const boundaryMap=boundaryMaps[Number(onboard)];
+    seaUniforms.boundaryColor.value=boundaryMap.texture;seaUniforms.boundaryDepth.value=boundaryMap.depthTexture;
+    const projection=camera.projectionMatrix.elements;
+    const size=Math.min(options.quality==='reference'?1024:640,Math.ceil(height*projection[5]*.38));
+    boundaryMap.setSize(3*size,2*size);
+    boundaryLens.position.copy(camera.position);
+    if(!onboard)boundaryLens.position.y=uniforms.cameraWaterline.value;
+    seaUniforms.boundaryOrigin.value.set(boundaryLens.position.x,boundaryLens.position.y,boundaryLens.position.z,size);
+    wetArea.makeEmpty();captureArea.makeEmpty();
+    const cone=Math.atan(Math.hypot(1/projection[0],1/projection[5]))+Math.acos(1/1.333),sin=Math.sin(cone),cos=Math.cos(cone);
+    camera.getWorldDirection(viewAxis);viewBounds.length=0;
+    movingObjects.forEach((o,j)=>{
+      const b=movingBounds[j];
+      if(b===options.vesselBounds)return;
+      if(!o.visible)b.makeEmpty();else b.setFromObject(o);
+    });
+    for(const box of sceneBounds){
+      if(box.isEmpty())continue;
+      box.getCenter(toBox).sub(camera.position);
+      const forward=toBox.dot(viewAxis),side=Math.sqrt(Math.max(0,toBox.lengthSq()-forward*forward));
+      const submerged=box.min.y<=tide+vertical&&box.distanceToPoint(camera.position)<reach;
+      if(submerged)wetArea.union(box);
+      if(straddling||submerged||forward*sin-side*cos>=-.5*box.getSize(extent).length()){
+        viewBounds.push(box);captureArea.union(box);
+      }
+    }
+    const low=seaUniforms.wetMin.value,high=seaUniforms.wetMax.value;
+    low.set(0,0,0,-1);
+    if(!wetArea.isEmpty()){
+      low.set(wetArea.min.x,wetArea.min.y,wetArea.min.z,reach);high.copy(wetArea.max);high.y=Math.min(high.y,tide+vertical);
+    }
+    const inside=viewBounds.some(box=>box.containsPoint(boundaryLens.position));
+    if(inside)boundaryLens.clearViewOffset();
+    for(const [i,axis] of axes.entries()){
+      boundaryLens.up.set(0,axis.y===0?1:0,axis.y);
+      boundaryLens.lookAt(portAxis.copy(boundaryLens.position).add(axis));
+      boundaryLens.updateMatrixWorld();
+      let left=inside?0:size,bottom=left,right=size-left,top=right;
+      let nearest=inside ? .1 : 20000,farthest=inside ? -faceBounds.copy(captureArea).applyMatrix4(boundaryLens.matrixWorldInverse).min.z : .1;
+      if(!inside)for(const box of viewBounds){
+        const {min,max}=faceBounds.copy(box).applyMatrix4(boundaryLens.matrixWorldInverse);
+        const far=-min.z;if(far<=.1||-max.z>=20000)continue;
+        const near=Math.max(.1,-max.z),s=.5*size;
+        const x0=s*(1+min.x/(min.x<0?near:far)),x1=s*(1+max.x/(max.x>0?near:far));
+        const y0=s*(1+min.y/(min.y<0?near:far)),y1=s*(1+max.y/(max.y>0?near:far));
+        if(x1<0||x0>size||y1<0||y0>size)continue;
+        nearest=Math.min(nearest,near);farthest=Math.max(farthest,far);
+        left=Math.min(left,x0);bottom=Math.min(bottom,y0);right=Math.max(right,x1);top=Math.max(top,y1);
+      }
+      const rect=seaUniforms.boundaryRects.value[i];
+      if(right<=left||top<=bottom||farthest<=.1){rect.set(1,1,0,0);continue;}
+      left=Math.max(0,Math.floor(left)-2);bottom=Math.max(0,Math.floor(bottom)-2);
+      right=Math.min(size,Math.ceil(right)+2);top=Math.min(size,Math.ceil(top)+2);
+      rect.set(left/size,bottom/size,right/size,top/size);
+      boundaryLens.near=Math.max(.1,nearest-.1);boundaryLens.far=Math.min(20000,farthest+.1);
+      seaUniforms.boundaryClip.value[i].set(boundaryLens.near,1-boundaryLens.near/boundaryLens.far);
+      if(inside)boundaryLens.updateProjectionMatrix();
+      else boundaryLens.setViewOffset(size,size,left,size-top,right-left,top-bottom);
+      boundaryMap.viewport.set(i%3*size+left,Math.floor(i/3)*size+bottom,right-left,top-bottom);
+      boundaryMap.scissor.copy(boundaryMap.viewport);
+      renderer.setRenderTarget(boundaryMap);
+      renderer.render(scene,boundaryLens);
+    }
   }
-
   function setView(camera) {
     const tide = uniforms.waterLevel.value;
     dome.position.copy(camera.position);
     sea.position.set(camera.position.x,tide,camera.position.z);
     const underwater = camera.position.y <= uniforms.cameraWaterline.value;
-    if(spill)spill.visible=!underwater && camera.position.y-tide<128.;
-    dome.visible = options.fullScale || !underwater;
+    sea.material=sides[2*uniforms.lensPlane.value.w];
     scene.background = underwater ? waterColor : airColor;
     scene.fog.color.copy(scene.background);
     scene.fog.density = underwater ? .115 + .53*uniforms.turbidity.value : .003;
   }
 
   return {
-    uniforms:seaUniforms,waveDefines,
-    setView,
+    uniforms:seaUniforms,waveDefines,sampleOpenSea:openField.sample,
+    dispose(){sky.dispose();indirectSky.dispose();environment.dispose();visibleSlopes.dispose();profiles.dispose();vesselTarget.dispose();vesselPass.dispose();hullUnderlight.dispose();penumbra.dispose();filterQuad.geometry.dispose();filterQuad.material.dispose();sightQuad.material.dispose();for(const map of [windField,reflection,bowReflection,...boundaryMaps,...deckMaps,...sightMaps])map.dispose();},
+    shadowBoat(changed){
+      if(!sun.visible)return;
+      const {min,max}=vesselBounds.copy(options.vesselBounds).applyMatrix4(toLight);
+      const right=.125*Math.ceil(4*(max.x-min.x))+.04,top=.125*Math.ceil(4*(max.y-min.y))+.04;
+      const redraw=changed||right!==vesselLens.right||top!==vesselLens.top;
+      vesselLens.right=right;vesselLens.left=-right;vesselLens.top=top;vesselLens.bottom=-top;
+      uniforms.shadowFootprint.value.set(.5/right,.5/top);
+      vesselLens.updateProjectionMatrix();
+      vesselBounds.getCenter(boatLight).applyMatrix4(lightBasis);
+      vesselLens.position.copy(boatLight).addScaledVector(sunDirection,2*vesselExtent);
+      vesselLens.lookAt(boatLight);vesselLens.updateMatrixWorld();
+      uniforms.vesselShadowMatrix.value.multiplyMatrices(vesselLens.projectionMatrix,vesselLens.matrixWorldInverse);
+      if(!redraw)return;
+      const target=renderer.getRenderTarget();
+      scene.overrideMaterial=vesselPass;renderer.shadowMap.enabled=false;
+      renderer.setRenderTarget(vesselTarget);renderer.render(scene,vesselLens);renderer.setRenderTarget(target);
+      renderer.shadowMap.enabled=true;scene.overrideMaterial=null;shadowFilterDirty=true;
+    },
     setWake(index, position, velocity) {
       seaUniforms.boatWakes.value[index].set(position.x,position.z,velocity.x,velocity.z);
-    },
-    setWakeTrail(now,history,current) {
-      const u=seaUniforms,b=u.wakeBounds.value;
-      b.set(Infinity,Infinity,-Infinity,-Infinity);
-      u.wakeLength.value=1+history.length;
-      [now,...history].forEach((sample,i)=>{
-        const age=now.time-sample.time,points=u.wakeTrail.value[i],power=u.wakeDrive.value[i];
-        sample.positions.forEach((p,j)=>{
-          const rpm=sample.drive[j],wash=2.8*u.vesselScale.value*rpm*(1.-Math.exp(-age*.58));
-          const x=p.x+current[0]*age-Math.cos(sample.heading)*wash;
-          const z=p.z-current[1]*age+Math.sin(sample.heading)*wash;
-          points.setComponent(2*j,x);points.setComponent(2*j+1,z);
-          power.setComponent(j,Math.abs(rpm)*Math.exp(-age*.32));
-          b.x=Math.min(b.x,x-3.5*u.vesselScale.value);b.y=Math.min(b.y,z-3.5*u.vesselScale.value);
-          b.z=Math.max(b.z,x+3.5*u.vesselScale.value);b.w=Math.max(b.w,z+3.5*u.vesselScale.value);
-        });
-      });
-    },
-    lightSeabed(material) {
-      material.onBeforeCompile = shader => {
-        shader.uniforms.oceanTime = uniforms.oceanTime;
-        shader.uniforms.waterLevel = uniforms.waterLevel;
-        shader.uniforms.turbidity = uniforms.turbidity;
-        shader.vertexShader = 'varying vec3 bedPoint;\n' + shader.vertexShader.replace(
-          '#include <worldpos_vertex>',
-          '#include <worldpos_vertex>\nbedPoint = (modelMatrix * vec4(transformed,1.)).xyz;',
-        );
-        shader.fragmentShader = `
-          varying vec3 bedPoint;
-          uniform float oceanTime;
-          uniform float waterLevel;
-          uniform float turbidity;
-        ` + shader.fragmentShader.replace('#include <opaque_fragment>', /* glsl */ `
-          float bedDepth = max(0., waterLevel-bedPoint.y);
-          vec2 bedUV = bedPoint.xz*5.;
-          float crestA = sin(bedUV.x+bedUV.y*.64+sin(bedUV.y*.9+oceanTime*.72)-oceanTime*.58);
-          float crestB = sin(bedUV.y-bedUV.x*.67+sin(bedUV.x*.84-oceanTime*.61)+oceanTime*.47);
-          float caustic = pow(max(0.,1.-abs(crestA+crestB)),6.);
-          float sunlight = exp(-bedDepth*mix(.39,1.60,turbidity));
-          outgoingLight *= mix(vec3(.37,.57,.81),vec3(.87,.96,1.),sunlight);
-          outgoingLight += reflectedLight.directDiffuse*caustic*sunlight*.40;
-          #include <opaque_fragment>
-        `);
-      };
     },
     resize(width, height, bowWidth = width, bowHeight = height) {
       bowViewHeight=bowHeight;
       const views = [[width, height, reflection, submerged], [bowWidth, bowHeight, bowReflection, bowSubmerged]];
-      for (const [w, h, reflected, refracted] of views) {
+      for (const [i,[w, h, reflected, refracted]] of views.entries()) {
+        sightMaps[i].setSize(8*Math.max(2,Math.ceil(w/16)),4*Math.max(2,Math.ceil(h/16)));
         const longest = Math.max(w, h, 1);
-        const reflectionMax = options.fullScale ? (options.quality==='reference' ? 2048 : 960) : 1280;
-        const refractionMax = options.fullScale ? (options.quality==='reference' ? 1200 : 640) : 900;
-        const reflectionScale = Math.min(.75, reflectionMax / longest);
-        const refractionScale = Math.min(.60, refractionMax / longest);
+        const reflectionMax = options.quality==='reference' ? 2048 : 960;
+        const reflectionScale = Math.min(.75, reflectionMax / longest)*(options.quality==='optimized'?.5:1);
         reflected.setSize(Math.max(1, Math.round(w * reflectionScale)), Math.max(1, Math.round(h * reflectionScale)));
-        refracted.setSize(Math.max(1, Math.round(w * refractionScale)), Math.max(1, Math.round(h * refractionScale)));
+        refracted.setSize(w,h);
       }
     },
-    update(camera, focus, time, tide, turbidity, cameraWaterline=tide) {
+    update(camera, focus, time, tide, turbidity, cameraWaterline,normal) {
       uniforms.oceanTime.value = time;
+      profiles.update(time);
+      if(frameBands&&time!==waveFrameTime){
+        physicalSpectrum.forEach((b,i)=>{frameBands[i].z=(b.phase-b.omega*time)%(2*Math.PI);});
+        waveFrameTime=time;
+      }
       uniforms.turbidity.value = turbidity;
+      if(mediumTurbidity!==turbidity){
+        mediumTurbidity=turbidity;
+        uniforms.waterDiffuse.value.set(.34+.33*turbidity,.07+.195*turbidity,.028+.16*turbidity);
+        uniforms.waterBeam.value.set(.65+1.15*turbidity,.22+1.02*turbidity,.13+.72*turbidity);
+        uniforms.waterBack.value.set(.47+.82*turbidity,.14+.76*turbidity,.065+.83*turbidity);
+        uniforms.waterScatter.value.set(.0016+.007*turbidity,.0009+.012*turbidity,.012+.024*turbidity);
+      }
+      const depth=Math.max(0,cameraWaterline-camera.position.y);
+      uniforms.wetExposure.value=Math.exp(Math.min(Math.log(16),.78*uniforms.waterDiffuse.value.y*depth));
       uniforms.waterLevel.value = tide;
       uniforms.cameraWaterline.value = cameraWaterline;
+      uniforms.lensNear.value=camera.near;
+      camera.getWorldDirection(mirrorAim);
+      portNormal.set(normal[0],normal[2],-normal[1]);
+      const close=1-T.MathUtils.smoothstep(Math.abs(camera.position.y-cameraWaterline),2*camera.near,4*camera.near);
+      uniforms.portSurface.value.set(-portNormal.x/portNormal.y,-portNormal.z/portNormal.y,cameraWaterline-tide,close);
+      const proj=camera.projectionMatrix.elements,gap=(camera.position.y-cameraWaterline)*portNormal.y;
+      const mid=gap+camera.near*portNormal.dot(mirrorAim);
+      const span=camera.near*(Math.abs(portNormal.dot(portAxis.setFromMatrixColumn(camera.matrixWorld,0)))/proj[0]+Math.abs(portNormal.dot(portAxis.setFromMatrixColumn(camera.matrixWorld,1)))/proj[5]);
+      const port=uniforms.lensPlane.value;
+      port.set(gap*mirrorAim.x+camera.near*portNormal.x,gap*mirrorAim.y+camera.near*portNormal.y,gap*mirrorAim.z+camera.near*portNormal.z,mid>span+.002?0:mid<-span-.002?1:.5);
       setView(camera);
-      if(options.fullScale){
-        camera.getWorldDirection(mirrorAim);
-        const lead=Math.min(48,Math.max(0,camera.position.y-tide)/Math.max(.25,-mirrorAim.y));
+      const eyeHeight=Math.max(0,camera.position.y-tide);
+      uniforms.skyHorizonDip.value=Math.atan(Math.sqrt(2*eyeHeight/effectiveEarthRadius));
+      const bottomRay=portAxis.setFromMatrixColumn(camera.matrixWorld,1).multiplyScalar(-1/proj[5]).add(mirrorAim);
+      const forward=bottomRay.x*mirrorAim.x+bottomRay.z*mirrorAim.z;
+      if(bottomRay.y<0&&forward>0){
+        const firstWater=Math.min(eyeHeight/-bottomRay.y,Math.sqrt(2*effectiveEarthRadius*eyeHeight));
+        const lead=(1-close)*firstWater*Math.max(0,1-.4/proj[0])*forward/(mirrorAim.x**2+mirrorAim.z**2);
         sea.position.x+=lead*mirrorAim.x;sea.position.z+=lead*mirrorAim.z;
       }
 
       const lens=sun.shadow.camera;
-      const distance=camera.position.distanceTo(focus);
-      let extent=distance<4?1.6:distance<16?10:36,offset=34,far=70;
-      sun.target.position.copy(focus);
-      if(options.fullScale){
-        boatLight.copy(focus).applyMatrix4(toLight);
-        shadowBounds.set(boatLight,boatLight).expandByScalar(options.workRadiusM).union(siteBounds);
-        const {min,max}=shadowBounds;
-        extent=Math.ceil(.5*Math.max(max.x-min.x,max.y-min.y))+1;
-        const bottom=Math.min(min.z,(tide-crestLimit-max.y*sunUp.y)/sunDirection.y);
-        offset=Math.ceil((max.z-bottom)*.5)+1;far=2*offset;
-        shadowBounds.getCenter(sun.target.position);
-        sun.target.position.z=.5*(max.z+bottom);
-        sun.target.position.applyMatrix4(lightBasis);
-        sun.shadow.bias=-.000012*70/far;
-      }
+      const site=options.shadowSite.position;
+      uniforms.lightPile.value.set(site.x,site.z,options.pileRadiusM,Math.max(0.,options.pileTopM+site.y-tide));
+      if(!sun.visible)return;
+      boatLight.copy(focus).applyMatrix4(toLight);
+      shadowBounds.set(boatLight,boatLight).expandByScalar(options.workRadiusM).union(siteBounds);
+      const {min,max}=shadowBounds;
+      const extent=Math.ceil(.5*Math.max(max.x-min.x,max.y-min.y))+1;
+      const bottom=Math.min(min.z,(tide-crestLimit-max.y*sunUp.y)/sunDirection.y);
+      const offset=Math.ceil((max.z-bottom)*.5)+1,far=2*offset;
+      uniforms.solarFootprint.value=.00465*(far-lens.near)/(2*extent);
+      shadowBounds.getCenter(sun.target.position);
+      sun.target.position.z=.5*(max.z+bottom);
+      sun.target.position.applyMatrix4(lightBasis);
+      sun.shadow.bias=-.000012*70/far;
       if(extent!==lens.top || far!==lens.far){
         lens.far=far;
         lens.left = lens.bottom = -extent;
@@ -1804,61 +2324,104 @@ export async function createMarineEnvironment(scene, renderer, piles, options={}
       sun.position.copy(sun.target.position).addScaledVector(sunDirection,offset);
     },
     captureWater(renderer, camera, onboard = false) {
-      if(updateGrid)updateGrid(camera);
       const tide = uniforms.waterLevel.value;
-      if (camera.position.y <= uniforms.cameraWaterline.value) return;
+      const height=onboard?bowViewHeight:renderer.domElement.height,time=uniforms.oceanTime.value;
+      const port=uniforms.lensPlane.value,immersion=port.w;
+      if(immersion>0.){
+        const target=renderer.getRenderTarget();
+        if(sun.visible&&shadowFilterDirty){
+          renderer.setRenderTarget(penumbra);renderer.render(shadowFilter,camera);shadowFilterDirty=false;
+        }
+        if(options.quality==='optimized'){
+          const map=sightMaps[+onboard],projection=camera.projectionMatrix.elements;
+          uniforms.sightColor.value=hdrTargets&&immersion===1?1:0;
+          uniforms.sightSize.value.set(map.width/8,map.height/4,Math.round(height*camera.aspect),height);
+          uniforms.sightLogRange.value=31/Math.log2(1+12/uniforms.waterBack.value.y);
+          sightProjection.set(projection[0],projection[5],projection[8],projection[9]);
+          const margin=2*Math.hypot(1/(projection[0]*(map.width/8-1)),1/(projection[5]*(map.height/4-1)));
+          sightClip.set(uniforms.cameraWaterline.value-camera.position.y>.01?tide+vertical-camera.position.y:1e6,
+            margin);
+          renderer.setRenderTarget(map);renderer.render(sightScene,camera);uniforms.waterSight.value=map.texture;
+        }
+        renderer.setRenderTarget(target);
+      }
       camera.getWorldDirection(mirrorAim);
-      if(spill?.visible)spill.selectBlocks(camera,onboard?bowViewHeight:renderer.domElement.height);
-      const captureSubmerged=options.quality!=='optimized'||camera.position.y-tide<14&&mirrorAim.y<0;
-      seaUniforms.refractionEnabled.value=captureSubmerged?1:0;
-
-      mirror.position.copy(camera.position);
-      mirror.position.y = 2*tide-camera.position.y;
-      mirror.up.set(0,1,0).applyQuaternion(camera.quaternion);
-      mirror.up.y *= -1;
-      camera.getWorldDirection(mirrorAim);
-      mirrorAim.y *= -1;
-      mirror.lookAt(mirrorAim.add(mirror.position));
-      mirror.projectionMatrix.copy(camera.projectionMatrix);
-      mirror.projectionMatrixInverse.copy(camera.projectionMatrixInverse);
-      mirror.updateMatrixWorld();
-      seaUniforms.reflectionMatrix.value.multiplyMatrices(mirror.projectionMatrix,mirror.matrixWorldInverse);
-      const reflected = onboard ? bowReflection : reflection;
-      const refracted = onboard ? bowSubmerged : submerged;
-      seaUniforms.reflectionMap.value = reflected.texture;
-      seaUniforms.submergedColor.value = refracted.texture;
-      seaUniforms.submergedDepth.value = refracted.depthTexture;
-      seaUniforms.waterProjection.value.copy(camera.projectionMatrix);
-      seaUniforms.inverseWaterProjection.value.copy(camera.projectionMatrixInverse);
-
+      const basis=camera.matrixWorld.elements,projection=camera.projectionMatrix.elements;
+      const span=Math.abs(basis[1])/projection[0]+Math.abs(basis[5])/projection[5],lowerRay=mirrorAim.y-span;
+      const missesWater=lowerRay>=0&&camera.position.y>tide+vertical||mirrorAim.y+span<=0&&camera.position.y<tide-vertical;
+      const beam=uniforms.waterBeam.value,attenuation=Math.min(beam.x,beam.y,beam.z);
+      const waterRange=immersion===1?(16+Math.log(uniforms.wetExposure.value))/attenuation:Infinity;
+      const eyeLevel=Math.max(0,camera.position.y-tide);
+      const seaRange=immersion===0?Math.min(7/uniforms.marineExtinction.value.y,
+        Math.sqrt(2*effectiveEarthRadius*eyeLevel)+Math.sqrt(2*effectiveEarthRadius*vertical)):waterRange;
+      const waterVisible=!missesWater&&updateGrid(camera,seaRange);
+      sea.visible=waterVisible;
+      const reach=(9+Math.log(uniforms.wetExposure.value))/attenuation;
+      const captureBoundary=immersion>0&&tide-vertical-camera.position.y<reach;
+      seaUniforms.boundaryOrigin.value.w=0;
+      coat.image.value=null;coat.pixels.value=0;
+      const deckVisible=immersion<1&&prepareDeck(camera,height,onboard);
+      if (!deckVisible&&(!waterVisible||immersion===1&&!captureBoundary)) return;
       const target = renderer.getRenderTarget();
       const clipping = renderer.clippingPlanes;
       const shadowUpdate = renderer.shadowMap.autoUpdate;
       const layers = camera.layers.mask;
       const background = scene.background;
-      const clearColor = renderer.getClearColor(new T.Color());
+      renderer.getClearColor(clearColor);
       const clearAlpha = renderer.getClearAlpha();
-      reflectClip.constant = -tide + .004;
-      submergedClip.constant = tide + crestLimit + .035;
+      submergedClip.constant = tide + contactCrest + .035;
       sea.visible = false;
       dome.visible = false;
       renderer.shadowMap.autoUpdate = false;
       try {
+        port.w=0;
         scene.background = null;
         renderer.setClearColor(0x000000,0);
-        renderer.clippingPlanes = reflectPlanes;
-        renderer.setRenderTarget(reflected);
-        renderer.render(scene,mirror);
+        if(deckVisible&&refreshDeck(onboard,time)){
+          const map=deckMaps[+onboard];
+          renderer.clippingPlanes=deckPlanes;renderer.setRenderTarget(map);
+          renderer.render(scene,mirror);
+          renderer.clippingPlanes=clipping;
+        }
+        if(!waterVisible)return;
+        if(captureBoundary){
+          drawBoundary(camera,onboard,height,tide,reach,immersion===.5);
+          if(immersion===1)return;
+        }
+        refractionFrustum.setFromProjectionMatrix(refractionView.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse));
+        const pixelLimit=.75*height*projection[5]*Math.hypot(1,1/projection[0],1/projection[5]);
+        const transmissionRange=Math.min(pixelLimit,(camera.position.y-tide+crestLimit)/.09);
+        const captureSubmerged=options.quality==='reference'||lowerRay<-.09&&options.submergedSites.some(([p,radius])=>{
+          wetBounds.center.set(p.x,tide,p.z);wetBounds.radius=radius+contactCrest;
+          return camera.position.distanceToSquared(wetBounds.center)<(transmissionRange+wetBounds.radius)**2&&refractionFrustum.intersectsSphere(wetBounds);
+        });
+        seaUniforms.refractionEnabled.value=captureSubmerged?1:0;
 
-        scene.background = background;
-        renderer.setClearColor(clearColor,clearAlpha);
-          camera.layers.disable(2);
+        if(immersion===0){
+          reflectClip.constant=-tide;reflectCamera(camera,reflectClip);reflectClip.constant+=contactCrest+.035;
+          seaUniforms.reflectionMatrix.value.multiplyMatrices(mirror.projectionMatrix,mirror.matrixWorldInverse);
+          const reflected = onboard ? bowReflection : reflection;
+          seaUniforms.reflectionMap.value = reflected.texture;
+          seaUniforms.reflectionDepth.value = reflected.depthTexture;
+          renderer.clippingPlanes = reflectPlanes;
+          renderer.setRenderTarget(reflected);
+          renderer.render(scene,mirror);
+        }
         if(captureSubmerged){
+          const refracted = onboard ? bowSubmerged : submerged;
+          seaUniforms.submergedColor.value = refracted.texture;
+          seaUniforms.submergedDepth.value = refracted.depthTexture;
+          seaUniforms.waterProjection.value.copy(camera.projectionMatrix);
+          seaUniforms.inverseWaterProjection.value.copy(camera.projectionMatrixInverse);
+          camera.layers.set(0);camera.layers.enable(4);
           renderer.clippingPlanes = submergedPlanes;
+          coat.underwater.value=1;
           renderer.setRenderTarget(refracted);
           renderer.render(scene,camera);
         }
       } finally {
+        port.w=immersion;
+        coat.underwater.value=0;
         camera.layers.mask = layers;
         renderer.setRenderTarget(target);
         renderer.clippingPlanes = clipping;
@@ -1867,7 +2430,11 @@ export async function createMarineEnvironment(scene, renderer, piles, options={}
         renderer.setClearColor(clearColor,clearAlpha);
         dome.position.copy(camera.position);
         dome.visible = true;
-        sea.visible = true;
+        sea.visible = waterVisible;
+        if(deckVisible){
+          const map=deckMaps[+onboard];coat.image.value=map.texture;
+          coat.pixels.value=deckFocal;
+        }
       }
     },
   };

@@ -1,292 +1,288 @@
-import {applyJoints, armGeometry, bowOptics, createASV, equip, jointLimits, tools} from './vessel.js';
+import {applyJoints, armCgShift, armGeometry, armStowAnglesDeg, bowOptics, createASV, hullLengthM, hullWidthM, jointLimits, rollGmM, shaftAxis, shaftCenters, waterplaneRotation} from './vessel.js';
+import {advanceFossen, angles, rotate, stepSeconds} from './dynamics.js';
 import {waveAt as sampleWaves,waveSpectrum} from './offshore-waves.js';
 import {createPileDiffraction} from './pile-diffraction.js';
 import {nantucketSpectrum} from './assets/offshore/ndbc-44020.js';
 import * as T from './vendor/three/build/three.core.min.js';
 
-export const stepSeconds = 1 / 120;
-const vesselLengthM = 1;
-const vesselScale = vesselLengthM / .18;
+export {stepSeconds};
+export const sprayStep=6*stepSeconds;
+export const washStep=4*sprayStep;
+export const wettingStep=2*sprayStep,wettingFrames=256;
+const vesselLengthM = 27;
+export const vesselScale = vesselLengthM / hullLengthM;
 const lengthRatio = vesselLengthM / 5.7, timeRatio = Math.sqrt(lengthRatio);
-const hullWaterline={centerXM:-.129869*lengthRatio,widthM:5.967021*lengthRatio,lengthM:5.321841*lengthRatio};
 export const OFFSHORE_PROFILE = Object.freeze({
-  maxRpm: 1800/timeRatio, maxThrustN: 1500*lengthRatio**3, propellerLeverM: .0717*vesselScale, massKg: 2300*lengthRatio**3,
+  speedScale: 4.4,
+  maxRpm: 1800/timeRatio, maxThrustN: 1500*lengthRatio**3, propellerLeverM: (shaftCenters[1].z-shaftCenters[0].z)*.5*vesselScale, massKg: 2300*lengthRatio**3,
   surgeDragLinear: 420*lengthRatio**2.5, surgeDragQuadratic: 380*lengthRatio**2,
-  swayDragLinear: 900*lengthRatio**2.5, swayDragQuadratic: 550*lengthRatio**2,
+  swayDragLinear: 1800*lengthRatio**2.5, swayDragQuadratic: 550*lengthRatio**2,
   yawInertiaKgM2: 7200*lengthRatio**5, yawDragLinear: 1900*lengthRatio**4.5, yawDragQuadratic: 850*lengthRatio**5,
   rpmTimeConstantS: .7*timeRatio, rudderArmM: 2.1*lengthRatio,
 });
 const limitsRad = jointLimits.map(pair=>pair.map(deg=>deg*Math.PI/180));
+const degrees=180/Math.PI;
 const jointRateRadps = [.45, .35, .5];
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
-const wrap = x => Math.atan2(Math.sin(x), Math.cos(x));
 
 function sceneFor(options,seed) {
-  const radius = options.monopileRadiusM ?? 5;
+  const modelScale = 4.5;
+  const radius = options.monopileRadiusM ?? 5*modelScale;
   const ladderAngle = -Math.PI / 2;
-  const standOffM=.25, rungRadius=radius+standOffM, fenderY=-(rungRadius+.85-.203);
-  const rungSpacingM = .275, rungBaseM = -3.7, rungCount = Math.round((15-rungBaseM)/rungSpacingM)+1;
-  let randomState=seed>>>0;
+  const standOffM=.25*modelScale, rungRadius=radius+standOffM, fenderY=-(rungRadius+(.85-.203)*modelScale);
+  const topM=15*modelScale, rungSpacingM=.275*modelScale, rungBaseM=-3.7*modelScale, rungCount=Math.round((topM-rungBaseM)/rungSpacingM)+1;
+  const widthM=.5*modelScale, crossSectionM=.03*modelScale, rungRadiusM=crossSectionM/Math.sqrt(2);
+  let randomState=(seed>>>0)+10*0x6d2b79f5;
   const random=()=>{randomState=(randomState+0x6d2b79f5)>>>0;let x=Math.imul(randomState^randomState>>>15,randomState|1);x^=x+Math.imul(x^x>>>7,x|61);return ((x^x>>>14)>>>0)/4294967296;};
   const rungs = Array.from({length: rungCount}, (_, i) => {
     const zM = rungBaseM + i * rungSpacingM;
     return {id:`rung-${i + 1}`,positionM:[rungRadius*Math.cos(ladderAngle),rungRadius*Math.sin(ladderAngle),zM],
-      normal:[Math.cos(ladderAngle),Math.sin(ladderAngle),0],widthM:.5,crossSectionM:.03,
-      cleaningFaceWidthM:.03,radiusM:.03/Math.sqrt(2),cleaningGrid:Array(20).fill(0)};
+      normal:[Math.cos(ladderAngle),Math.sin(ladderAngle),0],widthM,crossSectionM,
+      cleaningFaceWidthM:crossSectionM,radiusM:rungRadiusM,cleaningGrid:Array(20).fill(0)};
   });
   const splashCoatingPatches = [
-    {id:'splash-a',angleRad:ladderAngle+.45,zM:.9,widthM:.42,heightM:.3,appearance:'coating-loss'},
-    {id:'splash-b',angleRad:ladderAngle+.8,zM:.75,widthM:.32,heightM:.26,appearance:'intact'},
-  ].map(p=>({...p,positionM:[(radius+.015)*Math.cos(p.angleRad),(radius+.015)*Math.sin(p.angleRad),p.zM],
+    {id:'splash-a',angleRad:ladderAngle+.45,zM:.9*modelScale,widthM:.42*modelScale,heightM:.3*modelScale,appearance:'coating-loss'},
+    {id:'splash-b',angleRad:ladderAngle+.8,zM:.75*modelScale,widthM:.32*modelScale,heightM:.26*modelScale,appearance:'intact'},
+  ].map(p=>({...p,positionM:[(radius+.015*modelScale)*Math.cos(p.angleRad),(radius+.015*modelScale)*Math.sin(p.angleRad),p.zM],
     normal:[Math.cos(p.angleRad),Math.sin(p.angleRad),0]}));
-  const buoys = [0,1,2,3].map(i=>{
-    const angle=-Math.PI/2+i*Math.PI/2,r=110;
-    const chartPositionM=i===0?[(random()-.5)*4,-150+(random()-.5)*6]:[r*Math.cos(angle),r*Math.sin(angle)];
-    const id=`buoy-${i+1}`;
-    const working=i!==2&&!(options.failedBuoys??[]).includes(id)&&!(options.lamp==='off'&&i===0);
-    return {id,chartPositionM,positionM:[...chartPositionM,0],mooringPhaseRad:random()*2*Math.PI,
-      ...(i===0?{focalPlaneHeightM:2.6,lensDiameterM:.4}:{}),
-      mastHeightM:2.2,bodyColor:i===0?'yellow':'orange',
-      light:{color:i===0?'yellow':i===2?'red':'green',periodS:2.5,phaseS:i*.4+random(),flashFraction:.35,working}};
-  });
   const fenderConditions=[0,1].map(()=>{const chance=random();return chance<.35?'normal':chance<.8?'scuffed':'deformed';});
   return {
-    originM:[0,0,0],
-    monopile:{id:'monopile',centerM:[0,0],radiusM:radius,seabedM:-30,waterlineM:0,topM:15,taperM:.035},
+    originM:[0,0,0],turbineScale:modelScale,workSurfaceSizeM:[.04595*vesselScale,.012*vesselScale],
+    monopile:{id:'monopile',centerM:[0,0],radiusM:radius,seabedM:-30,waterlineM:0,topM,taperM:.035*modelScale},
     fender:{id:'access-fender',members:[-1,1].map(sign=>({id:sign<0?'fender-port':'fender-starboard',
-      positionM:[sign*.9,fenderY,2.8],
-      normal:[0,-1,0],diameterM:.406,radiusM:.203,baseM:-3.7,topM:9.3,heightM:13,
+      positionM:[sign*.9*modelScale,fenderY,2.8*modelScale],
+      normal:[0,-1,0],diameterM:.406*modelScale,radiusM:.203*modelScale,baseM:rungBaseM,topM:9.3*modelScale,heightM:13*modelScale,
       condition:fenderConditions[sign<0?0:1]}))},
-    ladder:{id:'service-ladder',angleRad:ladderAngle,baseM:rungBaseM,topM:15,rungSpacingM,standOffM,widthM:.5,
-      railRadiusM:.025,rungRadiusM:.03/Math.sqrt(2),rungs},
-    splashCoatingPatches,buoys,randomizationSeed:seed,
-    vesselGeometry:{lengthM:vesselLengthM,widthM:.1884*vesselScale,draftM:.025*vesselScale,
-      armReachM:(armGeometry.upper+armGeometry.forearm+tools.brush.length)*vesselScale,
+    ladder:{id:'service-ladder',angleRad:ladderAngle,baseM:rungBaseM,topM,rungSpacingM,standOffM,widthM,
+      railRadiusM:.025*modelScale,rungRadiusM,rungs},
+    splashCoatingPatches,randomizationSeed:seed,
+    vesselGeometry:{lengthM:vesselLengthM,widthM:hullWidthM*vesselScale,draftM:.057754*vesselScale,
+      armUpperM:armGeometry.upper*vesselScale,armForearmM:armGeometry.forearm*vesselScale,
+      armReachM:(armGeometry.upper+armGeometry.forearm)*vesselScale,
       armMountBodyM:[armGeometry.baseX*vesselScale,0,armGeometry.shoulderZ*vesselScale],
-      cameraMountBodyM:[bowOptics.mount.x*vesselScale,-bowOptics.mount.z*vesselScale,bowOptics.mount.y*vesselScale],
-      cameraDownRad:bowOptics.downRad,cameraFovDeg:bowOptics.fov,jointLimitsRad:limitsRad},
+      cameraMountBodyM:bowOptics.mount.map(v=>v*vesselScale),
+      cameraDownRad:0,cameraFovDeg:bowOptics.fov,jointLimitsRad:limitsRad},
   };
 }
 
-function quaternion(roll,pitch,yaw) {
-  const cr=Math.cos(roll/2),sr=Math.sin(roll/2),cp=Math.cos(pitch/2),sp=Math.sin(pitch/2),cy=Math.cos(yaw/2),sy=Math.sin(yaw/2);
-  return [sr*cp*cy-cr*sp*sy,cr*sp*cy+sr*cp*sy,cr*cp*sy-sr*sp*cy,cr*cp*cy+sr*sp*sy];
-}
-
-function rotate2(x,y,angle) {
-  const c=Math.cos(angle),s=Math.sin(angle);
-  return [c*x-s*y,s*x+c*y];
-}
-
-function rotate3(q,[x,y,z]) {
-  const [a,b,c,d]=q,tx=2*(b*z-c*y),ty=2*(c*x-a*z),tz=2*(a*y-b*x);
-  return [x+d*tx+b*tz-c*ty,y+d*ty+c*tx-a*tz,z+d*tz+a*ty-b*tx];
-}
-
-function tipPose(state,scene) {
-  const [yaw,shoulder,elbow]=state.armJointsRad,[baseX,baseY,baseZ]=scene.vesselGeometry.armMountBodyM;
-  const [l1,l2]=armLengths(state,scene),reach=l1*Math.cos(shoulder)+l2*Math.cos(shoulder+elbow);
-  const [x,y,z]=rotate3(state.attitudeXYZW,[baseX+reach*Math.cos(yaw),baseY+reach*Math.sin(yaw),baseZ+l1*Math.sin(shoulder)+l2*Math.sin(shoulder+elbow)]);
-  return [state.positionM[0]+x,state.positionM[1]+y,state.positionM[2]+z];
-}
-
-function threeToENU(point) { return [point.x,-point.z,point.y]; }
-function dot3(a,b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
-function sub3(a,b) { return [a[0]-b[0],a[1]-b[1],a[2]-b[2]]; }
-
-function armLengths(state,scene) {
-  const scale=scene.vesselGeometry.armScale;
-  return [.09*scale,.095*scale+tools[state.tool].length*scale];
-}
-
-export function createOffshorePlant(options={}) {
-  const seed=options.seed??1,sea=options.sea;
-  const profile={...OFFSHORE_PROFILE,...options.profile},scene=sceneFor(options,seed);
-  const weather={tideM:options.tideM??0,tideAmplitudeM:options.tideAmplitudeM??.45,
-    tidePeriodS:options.tidePeriodS??44714,tidePhaseRad:options.tidePhaseRad??0,currentMps:options.currentMps??[0,0],
-    ...(sea==='stress'?{name:'stress',waveHeightM:3,wavePeriodS:3.85,waveFromDeg:246,windSpeed10mMps:13,windFromDeg:246}:
-      sea==='directional'?{name:'directional',waveHeightM:1.57,wavePeriodS:5.56,waveFromDeg:140,windSpeed10mMps:11.03,windFromDeg:165,
-        spectrum:nantucketSpectrum,waterDepthM:scene.monopile.waterlineM-scene.monopile.seabedM}:
-      sea==='moderate'?{name:'moderate',waveHeightM:1.54,wavePeriodS:5.26,waveFromDeg:319,windSpeed10mMps:7.78,windFromDeg:322}:
-      sea==='swell'?{name:'swell',waveHeightM:.67,wavePeriodS:3.85,waveFromDeg:246,windSpeed10mMps:4.98,windFromDeg:304}:
-        {name:'calm',waveHeightM:.33,wavePeriodS:7.69,waveFromDeg:142,windSpeed10mMps:1.99,windFromDeg:47}),...options.weather};
-  const waveBands=waveSpectrum(weather,seed);
-  const pileDiffraction=createPileDiffraction(waveBands,scene.monopile.radiusM,scene.monopile.centerM,weather.currentMps);
-  function waveAt(x,y,t=state.timeS){return sampleWaves(x,y,t,weather,seed,waveBands,null,pileDiffraction);}
-  const footprint={...hullWaterline,centerYM:0,headingRad:0};
-  function hullWaveAt(x,y,t,heading){footprint.headingRad=heading;return sampleWaves(x,y,t,weather,seed,waveBands,footprint,pileDiffraction);}
-  scene.vesselGeometry.massKg=profile.massKg;
-  for(const buoy of scene.buoys)updateBuoyPose(buoy,0);
-  const start=options.startPositionM??[0,-220],heading=Math.PI/2;
-  const initialWaves=hullWaveAt(start[0],start[1],0,heading);
-  const state={timeS:0,positionM:[start[0],start[1],start[2]??initialWaves.elevationM],headingRad:heading,
-    attitudeXYZW:quaternion(0,0,heading),velocityBodyMps:[0,0,0],angularVelocityBodyRadps:[0,0,0],
-    rollRad:0,pitchRad:0,waterLevelM:initialWaves.elevationM,rpm:[0,0],rudderRad:0,armJointsRad:[0,-.2,.4],tool:'brush',brushOn:false,
-    setpoints:{rpm:[0,0],rudderRad:0,armJointsRad:[0,-.2,.4]},tipPositionM:[]};
-  function updateBuoyPose(buoy,timeS){
-    const phase=2*Math.PI*timeS/(weather.wavePeriodS*8)+buoy.mooringPhaseRad;
-    const offset=[weather.currentMps[0]*4+.35*Math.sin(phase),weather.currentMps[1]*4+.35*Math.cos(phase*.83)];
-    const orbit=waveAt(...buoy.chartPositionM,timeS).orbitalOffsetM;
-    offset[0]+=orbit[0];offset[1]+=orbit[1];
-    const scale=Math.min(1,1.2/Math.hypot(...offset));
-    buoy.positionM[0]=buoy.chartPositionM[0]+offset[0]*scale;
-    buoy.positionM[1]=buoy.chartPositionM[1]+offset[1]*scale;
-    buoy.positionM[2]=waveAt(buoy.positionM[0],buoy.positionM[1],timeS).elevationM;
+export function createOffshorePlant(options={},boat=createASV('offshore')) {
+  const seed=options.seed??1,waveSeed=options.waveSeed??seed;
+  const profile={...OFFSHORE_PROFILE,...options.profile};
+  const {speedScale}=profile,forceScale=speedScale**2;
+  profile.controlTicks=Math.max(1,Math.round(12/speedScale));
+  profile.jointRateDegS=jointRateRadps.map(rate=>rate*speedScale*degrees);
+  profile.maxThrustN*=forceScale;
+  profile.rpmTimeConstantS/=speedScale;
+  profile.surgeDragLinear*=speedScale;
+  profile.swayDragLinear*=speedScale;
+  profile.yawDragLinear*=speedScale;
+  const scene=sceneFor(options,seed);
+  const [pileEast,pileNorth]=scene.monopile.centerM;
+  const externalMonopileFix=options.externalMonopileFix??[pileEast+6,pileNorth-8,15];
+  let diffraction;
+  const weather={tideM:0,tideAmplitudeM:.45,tidePeriodS:44714,tidePhaseRad:0,currentMps:[.12,.08],
+    name:'directional',waveHeightM:1.57,wavePeriodS:5.56,waveFromDeg:140,windSpeed10mMps:11.03,windFromDeg:165,
+    spectrum:nantucketSpectrum,waterDepthM:scene.monopile.waterlineM-scene.monopile.seabedM};
+  const waveBands=waveSpectrum(weather,waveSeed);
+  function pileDiffraction(){
+    return diffraction??=createPileDiffraction(waveBands,scene.monopile.radiusM,scene.monopile.centerM,weather.currentMps);
   }
-  const boat=createASV('offshore'),root=boat.root;
+  function waveAt(x,y,t=state.timeS){return sampleWaves(x,y,t,weather,waveSeed,waveBands,null,pileDiffraction());}
+  const mass=profile.massKg, {lengthM,widthM}=scene.vesselGeometry;
+  scene.vesselGeometry.massKg=mass;
+  const inertia=[1.1*mass,2.5*mass,2*mass,1.2*mass*(.4*widthM)**2,1.8*mass*(.25*lengthM)**2,2.7*profile.yawInertiaKgM2];
+  const flotationX=-.129869*lengthRatio, heaveStiffness=1025*9.81*31.3769*lengthRatio**2*forceScale;
+  const rollStiffness=mass*9.81*rollGmM*vesselScale*forceScale;
+  const pitchStiffness=heaveStiffness*(5.321841*lengthRatio)**2/12;
+  const linearDrag=[profile.surgeDragLinear,profile.swayDragLinear,.6*Math.sqrt(inertia[2]*heaveStiffness),
+    2*Math.sqrt(inertia[3]*rollStiffness),.8*Math.sqrt(inertia[4]*pitchStiffness),profile.yawDragLinear];
+  const quadraticDrag=[profile.surgeDragQuadratic,profile.swayDragQuadratic,0,0,0,profile.yawDragQuadratic];
+  const thrustAxis=[shaftAxis.x,-shaftAxis.z,shaftAxis.y];
+  const thrustMoments=shaftCenters.map(center=>center.clone().multiplyScalar(vesselScale).cross(shaftAxis));
+  const shaftZ=(shaftCenters[0].y+shaftCenters[1].y)*.5*vesselScale;
+  const start=options.startPositionM??[0,-220],heading=Math.PI/2,armJointsRad=armStowAnglesDeg.map(d=>d/degrees);
+  const initialState={timeS:0,positionM:[start[0],start[1],start[2]??0],headingRad:heading,
+    attitudeXYZW:[0,0,Math.sin(heading/2),Math.cos(heading/2)],velocityBodyMps:[0,0,0],angularVelocityBodyRadps:[0,0,0],
+    rollRad:0,pitchRad:0,rpm:[0,0],rudderRad:0,armJointsRad:[...armJointsRad],
+    setpoints:{rpm:[0,0],rudderRad:0,armJointsRad,jointsDeg:[...armStowAnglesDeg]},tipPositionM:[]};
+  const state={};
+  const root=boat.root;
   root.scale.setScalar(vesselScale);
-  const armScale=vesselScale;
-  scene.vesselGeometry.armScale=armScale;
-  scene.vesselGeometry.armUpperM=armGeometry.upper*armScale;
-  scene.vesselGeometry.armForearmM=armGeometry.forearm*armScale;
-  equip(boat.arm,'brush');
-  const wakeHistory=[];
-  function propellerSample(){
-    return {time:state.timeS,positions:boat.props.map(prop=>prop.getWorldPosition(new T.Vector3())),
-      heading:state.headingRad,drive:state.rpm.map(rpm=>rpm/profile.maxRpm)};
+  const sprayPoses=boat.serviceScale?new Array(40):null;
+  const washPoses=sprayPoses&&new Array(128);
+  const wetParts=[boat.body,boat.arm.yaw,boat.arm.shoulder,boat.arm.elbow];
+  const wetMatrices=sprayPoses&&new Float32Array(wettingFrames*wetParts.length*16);
+  function recordSprayPose(tick){
+    const q=root.quaternion,[u,v,w]=state.velocityBodyMps,[roll,pitch,yaw]=state.angularVelocityBodyRadps;
+    const pose=sprayPoses[tick%sprayPoses.length]={position:root.position.clone(),rotation:q.clone(),
+      velocity:new T.Vector3(u,w,-v).applyQuaternion(q),angular:new T.Vector3(roll,yaw,-pitch).applyQuaternion(q)};
+    if(tick%4===0)washPoses[tick/4%washPoses.length]={position:pose.position,rotation:pose.rotation,rpm:[...state.rpm]};
+    if(tick%2===0){
+      boat.arm.elbow.updateWorldMatrix(true,false);
+      const row=tick/2%wettingFrames;
+      wetParts.forEach((part,i)=>part.matrixWorld.toArray(wetMatrices,16*(row*wetParts.length+i)));
+    }
+  }
+  const [portPropeller,starboardPropeller]=boat.props;
+  const obstacles=[scene.monopile,...scene.fender.members.map(m=>({centerM:m.positionM,radiusM:m.radiusM}))];
+  const tip=new T.Vector3(),armShift=new T.Vector3(),armMoment=new T.Vector3(),down=new T.Vector3();
+  const inverseTrim=waterplaneRotation.clone().invert(),navigationFrame=new T.Quaternion(),navigationVector=new T.Vector3();
+  function navigation(hull=state){
+    const [x,y,z,w]=hull.attitudeXYZW;
+    const q=navigationFrame.set(x,z,-y,w).multiply(waterplaneRotation);
+    const body=v=>{
+      const p=navigationVector.set(v[0],v[2],-v[1]).applyQuaternion(inverseTrim);
+      return [p.x,-p.z,p.y];
+    };
+    return {attitudeXYZW:[q.x,-q.z,q.y,q.w],velocityBodyMps:body(hull.velocityBodyMps),angularVelocityBodyRadps:body(hull.angularVelocityBodyRadps)};
   }
 
   function updateVisual() {
-    state.attitudeXYZW=quaternion(state.rollRad,state.pitchRad,state.headingRad);
     root.position.set(state.positionM[0],state.positionM[2],-state.positionM[1]);
     root.quaternion.set(state.attitudeXYZW[0],state.attitudeXYZW[2],-state.attitudeXYZW[1],state.attitudeXYZW[3]);
-    state.tipPositionM=tipPose(state,scene);
+    boat.arm.tip.getWorldPosition(tip);
+    state.tipPositionM=[tip.x,-tip.z,tip.y];
   }
 
-  function step(dt,command={}) {
-    if(Math.abs(dt-stepSeconds)>1e-9)throw new RangeError('Offshore plant uses fixed 1/120 s steps');
-    const [u,v,w]=state.velocityBodyMps,[p,q,r]=state.angularVelocityBodyRadps,[x,y]=state.positionM;
-    const waves=hullWaveAt(x,y,state.timeS,state.headingRad);
-    if(command.rpm)state.setpoints.rpm=command.rpm;
-    if(command.rudderRad!==undefined)state.setpoints.rudderRad=command.rudderRad;
-    if(command.armJointsRad)state.setpoints.armJointsRad=command.armJointsRad;
-    const alpha=1-Math.exp(-dt/profile.rpmTimeConstantS);
-    for(let i=0;i<2;i++)state.rpm[i]+=alpha*(clamp(state.setpoints.rpm[i],-profile.maxRpm,profile.maxRpm)-state.rpm[i]);
-    state.rudderRad+=clamp(state.setpoints.rudderRad-state.rudderRad,-.08,.08);
-    for(let i=0;i<3;i++)state.armJointsRad[i]+=clamp(clamp(state.setpoints.armJointsRad[i],...limitsRad[i])-state.armJointsRad[i],-jointRateRadps[i]*dt,jointRateRadps[i]*dt);
-    if(command.tool&&command.tool!==state.tool){state.tool=command.tool;equip(boat.arm,command.tool);}
-    if(command.brushOn!==undefined)state.brushOn=command.brushOn;
-    boat.arm.joints=state.armJointsRad.map(a=>a*180/Math.PI);applyJoints(boat.arm);
-    const thrust=state.rpm.map(n=>profile.maxThrustN*n*Math.abs(n)/(profile.maxRpm*profile.maxRpm));
-    const fluid=rotate2(waves.velocityMps[0],waves.velocityMps[1],-state.headingRad),ru=u-fluid[0],rv=v-fluid[1];
-    const fx=thrust[0]+thrust[1]-profile.surgeDragLinear*ru-profile.surgeDragQuadratic*ru*Math.abs(ru);
-    const rudderForceY=(thrust[0]+thrust[1])*Math.sin(state.rudderRad);
-    const fy=rudderForceY-profile.swayDragLinear*rv-profile.swayDragQuadratic*rv*Math.abs(rv);
-    const mz=(thrust[1]-thrust[0])*profile.propellerLeverM-rudderForceY*profile.rudderArmM-
-      profile.yawDragLinear*r-profile.yawDragQuadratic*r*Math.abs(r);
-    state.velocityBodyMps[0]+=fx/profile.massKg*dt;
-    state.velocityBodyMps[1]+=fy/(profile.massKg*1.25)*dt;
-    state.velocityBodyMps[2]+=clamp((waves.elevationM-state.positionM[2])*1.4/lengthRatio-w*1.1/timeRatio,-1,1)*dt;
-    const forward=[Math.cos(state.headingRad),Math.sin(state.headingRad)],left=[-forward[1],forward[0]];
-    const pitchGoal=-Math.atan2(-waves.normal[0]*forward[0]-waves.normal[1]*forward[1],waves.normal[2]);
-    const rollGoal=Math.atan2(-waves.normal[0]*left[0]-waves.normal[1]*left[1],waves.normal[2]);
-    state.angularVelocityBodyRadps[0]+=(2.2*(rollGoal-state.rollRad)/lengthRatio-1.7*p/timeRatio)*dt;
-    state.angularVelocityBodyRadps[1]+=(2.2*(pitchGoal-state.pitchRad)/lengthRatio-1.7*q/timeRatio)*dt;
-    state.angularVelocityBodyRadps[2]+=mz/profile.yawInertiaKgM2*dt;
-    const [wx,wy]=rotate2(state.velocityBodyMps[0],state.velocityBodyMps[1],state.headingRad);
-    state.positionM[0]+=wx*dt;state.positionM[1]+=wy*dt;state.positionM[2]+=state.velocityBodyMps[2]*dt;
-    state.rollRad+=state.angularVelocityBodyRadps[0]*dt;state.pitchRad+=state.angularVelocityBodyRadps[1]*dt;
-    state.headingRad=wrap(state.headingRad+state.angularVelocityBodyRadps[2]*dt);state.timeS+=dt;
-    for(const buoy of scene.buoys)updateBuoyPose(buoy,state.timeS);
-    for(const buoy of scene.buoys)buoy.light.on=lightState(buoy.id);
-    state.attitudeXYZW=quaternion(state.rollRad,state.pitchRad,state.headingRad);
-    if(state.brushOn&&state.tool==='brush'){
-      boat.arm.spinning.rotation.x+=dt*45;
-      updateVisual();root.updateMatrixWorld(true);
-      const mount=boat.arm.mount,axis=threeToENU(mount.localToWorld(new T.Vector3(1,0,0)).sub(mount.localToWorld(new T.Vector3())).normalize());
-      const bristles=boat.arm.spinning.children.filter(x=>x.geometry?.type==='CylinderGeometry'&&x.geometry.parameters.radiusTop<.01).map(mesh=>{
-        const half=mesh.geometry.parameters.height/2;
-        return {a:threeToENU(mesh.localToWorld(new T.Vector3(0,-half,0))),
-          b:threeToENU(mesh.localToWorld(new T.Vector3(0,half,0))),radius:mesh.geometry.parameters.radiusTop*vesselScale};
-      });
-      const bristleZ=bristles.flatMap(x=>[x.a[2],x.b[2]]),brushRadius=Math.max(...bristles.map(x=>x.radius));
-      const brushMinZ=Math.min(...bristleZ)-brushRadius,brushMaxZ=Math.max(...bristleZ)+brushRadius;
-      for(const rung of scene.ladder.rungs){
-        if(brushMaxZ<rung.positionM[2]-rung.cleaningFaceWidthM/2||brushMinZ>rung.positionM[2]+rung.cleaningFaceWidthM/2)continue;
-        const normal=rung.normal,align=dot3(axis,normal.map(x=>-x));
-        if(align<=.8||Math.hypot(u,v)>=.2)continue;
-        const tangent=[-normal[1],normal[0],0],surface=rung.positionM.map((x,i)=>x+normal[i]*rung.radiusM);
-        const cells=new Set();
-        for(const {a,b,radius} of bristles){
-          const da=dot3(sub3(a,surface),normal),db=dot3(sub3(b,surface),normal);
-          if(Math.min(da,db)>radius||Math.max(da,db)<-radius)continue;
-          if(Math.min(a[2],b[2])>rung.positionM[2]+rung.cleaningFaceWidthM/2+radius||
-             Math.max(a[2],b[2])<rung.positionM[2]-rung.cleaningFaceWidthM/2-radius)continue;
-          const lo=Math.min(dot3(sub3(a,rung.positionM),tangent),dot3(sub3(b,rung.positionM),tangent))-radius;
-          const hi=Math.max(dot3(sub3(a,rung.positionM),tangent),dot3(sub3(b,rung.positionM),tangent))+radius;
-          for(let i=0;i<rung.cleaningGrid.length;i++){
-            const cell=(i+.5)/rung.cleaningGrid.length*rung.widthM-rung.widthM/2,half=rung.widthM/rung.cleaningGrid.length/2;
-            if(hi>=cell-half&&lo<=cell+half)cells.add(i);
-          }
-        }
-        if(!cells.size)continue;
-        for(const i of cells)rung.cleaningGrid[i]=clamp(rung.cleaningGrid[i]+dt*.45,0,1);
-      }
-    }
+  function updateArm(){
+    applyJoints(boat.arm,state.armJointsRad);
+    armCgShift(boat.arm,armShift);
+  }
+
+  function advanceHull(hull,dt,shift) {
+    const velocity=[...hull.velocityBodyMps,...hull.angularVelocityBodyRadps];
+    const [qx,qy,qz,qw]=hull.attitudeXYZW,inverse=[-qx,-qy,-qz,qw];
+    const currentBody=rotate(inverse,...weather.currentMps,0);
+    const [upX,upY,upZ]=rotate(inverse,0,0,1);
+    armMoment.crossVectors(shift,down.set(-upX,-upZ,upY)).multiplyScalar(mass*9.81*vesselScale*forceScale);
+    const heaveForce=-heaveStiffness*(hull.positionM[2]+flotationX*upX);
+    const rollMoment=-rollStiffness*upY, pitchMoment=pitchStiffness*upX-flotationX*heaveForce;
+    const [left,right]=hull.rpm.map(n=>profile.maxThrustN*n*Math.abs(n)/profile.maxRpm**2);
+    const total=left+right,[fx,fy,fz]=thrustAxis,[port,starboard]=thrustMoments;
+    const rudderY=total*fx*Math.sin(hull.rudderRad);
+    const wrench=[
+      fx*total+heaveForce*upX,fy*total+rudderY+heaveForce*upY,fz*total+heaveForce*upZ,
+      rollMoment*upZ+armMoment.x+left*port.x+right*starboard.x-shaftZ*rudderY,
+      pitchMoment*upZ-armMoment.z-left*port.z-right*starboard.z,
+      -rollMoment*upX-pitchMoment*upY+armMoment.y+left*port.y+right*starboard.y-profile.rudderArmM*rudderY,
+    ];
+    const motion=advanceFossen(hull.positionM,hull.attitudeXYZW,velocity,dt,inertia,linearDrag,quadraticDrag,wrench,currentBody);
+    hull.positionM=motion.position;hull.attitudeXYZW=motion.attitude;
+    hull.velocityBodyMps=motion.velocity.slice(0,3);hull.angularVelocityBodyRadps=motion.velocity.slice(3);
+    [hull.rollRad,hull.pitchRad,hull.headingRad]=angles(motion.attitude);
+  }
+
+  function resolveContacts(hull) {
+    const c=Math.cos(hull.headingRad),s=Math.sin(hull.headingRad);
     for(let pass=0;pass<3;pass++){
-      const obstacles=[scene.monopile,...scene.fender.members.map(member=>({centerM:member.positionM,radiusM:member.radiusM}))];
+      let contact=false;
       for(const obstacle of obstacles){
-        const dx=state.positionM[0]-obstacle.centerM[0],dy=state.positionM[1]-obstacle.centerM[1];
-        const [x,y]=rotate2(dx,dy,-state.headingRad),centerX=x-.005*vesselScale;
+        const dx=hull.positionM[0]-obstacle.centerM[0],dy=hull.positionM[1]-obstacle.centerM[1];
+        const centerX=c*dx+s*dy-.002525*vesselScale,y=c*dy-s*dx;
         const longitudinal=Math.abs(centerX)-scene.vesselGeometry.lengthM/2;
         const lateral=Math.abs(y)-scene.vesselGeometry.widthM/2;
         const u=Math.max(0,longitudinal),v=Math.max(0,lateral),outside=Math.hypot(u,v);
         const clearance=outside+Math.min(0,Math.max(longitudinal,lateral))-obstacle.radiusM;
         if(clearance>=0)continue;
-        const nx=outside?u/outside:Number(longitudinal>=lateral);
-        const ny=outside?v/outside:Number(lateral>longitudinal);
-        const normal=rotate2((centerX<0?-1:1)*nx,(y<0?-1:1)*ny,state.headingRad);
-        state.positionM[0]+=normal[0]*-clearance;state.positionM[1]+=normal[1]*-clearance;
-        const velocity=rotate2(state.velocityBodyMps[0],state.velocityBodyMps[1],state.headingRad);
-        const normalVelocity=velocity[0]*normal[0]+velocity[1]*normal[1];
-        if(normalVelocity<0){velocity[0]-=normalVelocity*normal[0];velocity[1]-=normalVelocity*normal[1];
-          const bodyVelocity=rotate2(velocity[0],velocity[1],-state.headingRad);
-          state.velocityBodyMps[0]=bodyVelocity[0];state.velocityBodyMps[1]=bodyVelocity[1];}
+        contact=true;
+        const nx=(centerX<0?-1:1)*(outside?u/outside:Number(longitudinal>=lateral));
+        const ny=(y<0?-1:1)*(outside?v/outside:Number(lateral>longitudinal));
+        const normalX=c*nx-s*ny,normalY=s*nx+c*ny;
+        hull.positionM[0]-=normalX*clearance;hull.positionM[1]-=normalY*clearance;
+        const velocity=rotate(hull.attitudeXYZW,...hull.velocityBodyMps);
+        const normalVelocity=velocity[0]*normalX+velocity[1]*normalY;
+        if(normalVelocity<0){velocity[0]-=normalVelocity*normalX;velocity[1]-=normalVelocity*normalY;
+          const [qx,qy,qz,qw]=hull.attitudeXYZW;
+          hull.velocityBodyMps=rotate([-qx,-qy,-qz,qw],...velocity);}
       }
+      if(!contact)break;
     }
-    state.waterLevelM=waves.elevationM;
+  }
+
+  function stepHull(hull,dt,rpm,rudder,shift) {
+    const alpha=1-Math.exp(-dt/profile.rpmTimeConstantS);
+    for(let i=0;i<2;i++)hull.rpm[i]+=alpha*(rpm[i]-hull.rpm[i]);
+    hull.rudderRad+=clamp(rudder-hull.rudderRad,-.08,.08);
+    advanceHull(hull,dt,shift);
+    resolveContacts(hull);
+  }
+
+  function hullSnapshot() {
+    return {positionM:[...state.positionM],attitudeXYZW:[...state.attitudeXYZW],velocityBodyMps:[...state.velocityBodyMps],
+      angularVelocityBodyRadps:[...state.angularVelocityBodyRadps],rpm:[...state.rpm],rudderRad:state.rudderRad,
+      rudderSetpoint:state.setpoints.rudderRad,armShift:armShift.toArray()};
+  }
+
+  function predictHull(snapshot,rpm,ticks) {
+    const hull={...snapshot,rpm:[...snapshot.rpm]};
+    const target=rpm.map(value=>clamp(value,-profile.maxRpm,profile.maxRpm));
+    const shift=new T.Vector3(...snapshot.armShift);
+    for(let i=0;i<ticks;i++)stepHull(hull,stepSeconds,target,snapshot.rudderSetpoint,shift);
+    return hull;
+  }
+
+  function hullRates(snapshot,rpm) {
+    const hull={...snapshot,rpm};
+    advanceHull(hull,stepSeconds,new T.Vector3(...snapshot.armShift));
+    const motion=navigation(hull);
+    return [motion.velocityBodyMps[0],motion.angularVelocityBodyRadps[2]];
+  }
+
+  function step(dt,command={}) {
+    if(Math.abs(dt-stepSeconds)>1e-9)throw new RangeError('Offshore plant uses fixed 1/120 s steps');
+    if(command.rpm)state.setpoints.rpm=command.rpm.map(r=>clamp(r,-profile.maxRpm,profile.maxRpm));
+    if(command.rudderRad!==undefined)state.setpoints.rudderRad=command.rudderRad;
+    if(command.jointsDeg){
+      state.setpoints.jointsDeg=command.jointsDeg.map((d,i)=>clamp(d,...jointLimits[i]));
+      state.setpoints.armJointsRad=state.setpoints.jointsDeg.map(d=>d/degrees);
+    }else if(command.armJointsRad){
+      state.setpoints.armJointsRad=command.armJointsRad.map((r,i)=>clamp(r,...limitsRad[i]));
+      state.setpoints.jointsDeg=state.setpoints.armJointsRad.map(r=>r*degrees);
+    }
+    if(state.armJointsRad.some((angle,i)=>angle!==state.setpoints.armJointsRad[i])){
+      for(let i=0;i<3;i++)state.armJointsRad[i]+=clamp(state.setpoints.armJointsRad[i]-state.armJointsRad[i],-jointRateRadps[i]*dt*speedScale,jointRateRadps[i]*dt*speedScale);
+      updateArm();
+    }
+    stepHull(state,dt,state.setpoints.rpm,state.setpoints.rudderRad,armShift);
+    if(state.rpm[0])portPropeller.rotation.x+=dt*state.rpm[0]*Math.PI/30;
+    if(state.rpm[1])starboardPropeller.rotation.x-=dt*state.rpm[1]*Math.PI/30;
+    state.timeS+=dt;
     updateVisual();
-    if(Math.round(state.timeS/stepSeconds)%60===0){
-      wakeHistory.unshift(propellerSample());
-      if(wakeHistory.length>12)wakeHistory.pop();
-    }
+    const stepIndex=Math.round(state.timeS/stepSeconds);
+    if(sprayPoses&&stepIndex%6===0)recordSprayPose(stepIndex/6);
     return state;
   }
 
   function advance(command,durationS=.1) {
-    for(let i=0,n=Math.round(durationS/stepSeconds);i<n;i++)step(stepSeconds,command);
+    for(let i=0,n=Math.round(durationS/stepSeconds);i<n;i++)step(stepSeconds,i===0?command:undefined);
     return state;
-  }
-
-  function lightState(id,timeS=state.timeS) {
-    const buoy=scene.buoys.find(x=>x.id===id);
-    if(!buoy)throw new Error(`Unknown buoy: ${id}`);
-    const {working,phaseS,periodS,flashFraction}=buoy.light;
-    return working&&((timeS+phaseS)%periodS)<periodS*flashFraction;
   }
 
   function sensors() {
     const wave=waveAt(state.positionM[0],state.positionM[1]);
-    return {timeS:state.timeS,positionM:[...state.positionM],attitudeXYZW:[...state.attitudeXYZW],headingRad:state.headingRad,
-      velocityBodyMps:[...state.velocityBodyMps],angularVelocityBodyRadps:[...state.angularVelocityBodyRadps],
-      rollRad:state.rollRad,pitchRad:state.pitchRad,rpm:[...state.rpm],rudderRad:state.rudderRad,
-      armJointsRad:[...state.armJointsRad],tool:state.tool,brushOn:state.brushOn,tipPositionM:[...state.tipPositionM],
+    const motion=navigation(),[rollRad,pitchRad,headingRad]=angles(motion.attitudeXYZW);
+    return {timeS:state.timeS,positionM:[...state.positionM],...motion,rollRad,pitchRad,headingRad,rpm:[...state.rpm],rudderRad:state.rudderRad,
+      armJointsRad:[...state.armJointsRad],tipPositionM:[...state.tipPositionM],
       waveElevationM:wave.waveM,tideLevelM:wave.tideM,waterLevelM:wave.elevationM,waveNormal:[...wave.normal],
       vessel:{lengthM:scene.vesselGeometry.lengthM,widthM:scene.vesselGeometry.widthM,draftM:scene.vesselGeometry.draftM},
       camera:{mountBodyM:[...scene.vesselGeometry.cameraMountBodyM],downRad:scene.vesselGeometry.cameraDownRad,fovDeg:scene.vesselGeometry.cameraFovDeg}};
   }
 
   function isReachable(target) {
-    const [qx,qy,qz,qw]=state.attitudeXYZW;
-    const [dx,dy,dz]=rotate3([-qx,-qy,-qz,qw],target.map((v,i)=>v-state.positionM[i]));
-    const [bx,by,bz]=scene.vesselGeometry.armMountBodyM,[l1,l2]=armLengths(state,scene);
-    const distance=Math.hypot(dx-bx,dy-by,dz-bz);
+    const shoulder=boat.arm.shoulder.getWorldPosition(tip);
+    const distance=Math.hypot(target[0]-shoulder.x,target[1]+shoulder.z,target[2]-shoulder.y);
+    const {armUpperM:l1,armForearmM:l2}=scene.vesselGeometry;
     return distance<=l1+l2&&distance>=Math.abs(l1-l2);
   }
 
-  for(const buoy of scene.buoys)buoy.light.on=lightState(buoy.id,0);
-  updateVisual();
-  wakeHistory.push(propellerSample());
-  return {scene,state,weather,profile,boat,wakeHistory,propellerSample,step,advance,lightState,sensors,observe:sensors,
-    isReachable,waveBands,waveAt,pileDiffraction,tipPose:()=>[...state.tipPositionM]};
+  function reset(){
+    Object.assign(state,structuredClone(initialState));
+    portPropeller.rotation.x=starboardPropeller.rotation.x=0;
+    updateArm();
+    updateVisual();
+    if(sprayPoses)recordSprayPose(0);
+  }
+  reset();
+  return {scene,state,weather,profile,inertia,boat,externalMonopileFix,sprayPoses,washPoses,wetParts,wetMatrices,step,advance,reset,navigation,sensors,observe:sensors,
+    hullSnapshot,predictHull,hullRates,isReachable,waveSeed,waveBands,waveAt,get pileDiffraction(){return pileDiffraction();},tipPose:()=>[...state.tipPositionM]};
 }

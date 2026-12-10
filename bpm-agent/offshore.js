@@ -1,24 +1,29 @@
-import {createOffshorePlant,stepSeconds} from './offshore-plant.js?v=3';
-import {createOffshoreWorld} from './offshore-world.js?v=10';
-import {offshoreSession} from './offshore-sample.js?v=8';
+import {createOffshorePlant,stepSeconds,vesselScale} from './offshore-plant.js';
+import {createASV} from './vessel.js';
+import {offshoreSession} from './offshore-sample.js';
 
 const el=id=>document.getElementById(id);
 const query=new URLSearchParams(location.search);
 const manual=query.has('manual'), bench=query.has('bench');
 const live=!manual&&!bench;
-const options={seed:Number(query.get('seed')??4100),weather:query.get('weather')??'clear',
-  sea:query.get('sea')??'directional',lamp:query.get('lamp')??'normal',tideM:Number(query.get('tideM')??0),quality:query.get('quality')??'optimized',
-  startPositionM:[0,-Number(query.get('rangeM')??220)]};
-const canvas=el('offshore-view'), bow=el('offshore-bow'), clock=el('clock');
-const phase=el('phase');
-let view=live?'dual':query.get('view')??'dual';
-let shot=live?'orbit':query.get('shot')??'approach', pendingTicks=0, controlTick, world;
-const plant=createOffshorePlant({seed:options.seed,sea:options.sea,lamp:options.lamp,tideM:options.tideM,startPositionM:options.startPositionM});
+const seed=Number(query.get('seed')??4100),startPositionM=[0,-Number(query.get('rangeM')??220)];
+const waveSeed=Number(query.get('waveSeed')??query.get('seed')??(live?crypto.getRandomValues(new Uint32Array(1))[0]:seed))>>>0;
+const externalMonopileFix=JSON.parse(query.get('externalMonopileFix')??'null');
+const canvas=el('offshore-view'), bow=el('offshore-bow');
+const followCamera=el('follow-camera');
+const progress=el('scene-progress');
+const defaultView=query.get('view')??'dual',defaultShot=query.get('shot')??(live?'free':'approach');
+let view=defaultView,shot=defaultShot,pendingTicks=0,controlTick,world;
+let observationImage;
+let turnX=0,turnY=0,panX=0,panY=0,travel=0,pendingTravel=0;
+const keys=new Set();
+const plant=createOffshorePlant({seed,waveSeed,startPositionM,externalMonopileFix},createASV('offshore',vesselScale));
 const deliver=offshoreSession(plant,true,live?runWindow:undefined);
 
-function draw(mode=view){world.draw(mode,shot);}
+function draw(mode=view,dragInset=false){world.draw(mode,shot,dragInset);}
 function setView(mode){view=mode;document.body.dataset.view=view;}
-function setShot(name){shot=name;}
+function setShot(name){shot=name;followCamera.ariaPressed=String(name==='follow');keys.clear();turnX=turnY=panX=panY=travel=pendingTravel=0;}
+followCamera.onclick=()=>{setShot(shot==='follow'?'free':'follow');draw();};
 function advance(seconds){
   pendingTicks+=seconds/stepSeconds;
   const count=Math.floor(pendingTicks+1e-8);
@@ -30,27 +35,41 @@ function advance(seconds){
 }
 
 function runWindow(ticks,step,measure){
-  return new Promise(resolve=>{
+  if(controlTick)throw new Error('A control window is already running');
+  return new Promise((resolve,reject)=>{
     controlTick=()=>{
-      step();
-      if(--ticks===0){
+      try{
+        step();
+        if(--ticks)return;
         controlTick=null;
         resolve(measure());
+      }catch(error){
+        controlTick=null;
+        reject(error);
       }
     };
   });
 }
 
 function startClock(){
-  let previous=performance.now(), lastHud=previous, renderedTime=plant.state.timeS;
-  setInterval(()=>{
-    const now=performance.now();
-    advance(Math.min((now-previous)/1000,.1));
+  let previous=performance.now(),renderedTime=plant.state.timeS;
+  function tick(){
+    const now=performance.now(),dt=Math.min((now-previous)/1000,.1);
     previous=now;
-    if(now-lastHud>=200){dashboard();lastHud=now;}
-  },1000/60);
+    advance(dt);
+    return dt;
+  }
+  let backgroundTimer;
+  function scheduleBackground(){
+    if(document.hidden)backgroundTimer=setInterval(tick,1000/60);
+    else clearInterval(backgroundTimer);
+  }
+  document.addEventListener('visibilitychange',scheduleBackground);
+  scheduleBackground();
   function render(){
-    if(renderedTime!==plant.state.timeS){draw();renderedTime=plant.state.timeS;}
+    const moved=updateCamera(tick());
+    if(renderedTime!==plant.state.timeS){draw(view,moved&&view==='dual');renderedTime=plant.state.timeS;}
+    else if(moved&&view!=='bow')draw('external',view==='dual');
     requestAnimationFrame(render);
   }
   requestAnimationFrame(render);
@@ -59,55 +78,79 @@ function startClock(){
 function info(){
   const render=world.renderer.info.render, cameras={};
   for(const [key,camera] of Object.entries(world.cameras??{})){
-    cameras[key]={position:camera.position.toArray(),quaternion:camera.quaternion.toArray(),fov:camera.fov,
+    cameras[key]={position:camera.position.toArray(),quaternion:camera.quaternion.toArray(),fov:camera.getEffectiveFOV(),
       near:camera.near,far:camera.far,aspect:camera.aspect};
   }
-  return {timeS:plant.state.timeS,positionM:plant.state.positionM,weather:options.weather,
+  return {timeS:plant.state.timeS,positionM:plant.state.positionM,weather:'partly-cloudy',waveSeed,
     view,shot,cameras,backing:{external:[canvas.width,canvas.height],bow:[bow.width,bow.height]},
     calls:render.calls,triangles:render.triangles};
 }
 
-function dashboard(){
-  const state=plant.state;
-  if(clock){
-    const time=Math.floor(state.timeS);
-    clock.textContent=String(Math.floor(time/60)).padStart(2,'0')+':'+String(time%60).padStart(2,'0');
-  }
-  el('xy').textContent=state.positionM.slice(0,2).map(v=>v.toFixed(1)).join(' / ');
-  el('velocity').textContent=state.velocityBodyMps[0].toFixed(2);
-  const [x,y,z,w]=state.attitudeXYZW;
-  const yaw=Math.atan2(2*(w*z+x*y),1-2*(y*y+z*z));
-  el('bearing').textContent=((450-yaw*180/Math.PI)%360).toFixed(1);
-}
-
 function resize(){
   const box=canvas.parentElement.getBoundingClientRect();
-  canvas.width=bench?1920:Math.max(640,Math.round(box.width));
-  canvas.height=bench?1080:Math.max(360,Math.round(box.height));
+  const width=bench?1920:Math.max(640,Math.round(box.width)),height=bench?1080:Math.max(360,Math.round(box.height));
+  if(canvas.width===width&&canvas.height===height)return;
+  canvas.width=width;canvas.height=height;
   if(world)draw();
 }
 
 function dispatch(request){
-  if(request.op==='image')return world.photo(shot).toDataURL();
+  if(request.op==='reset'){
+    plant.reset();
+    pendingTicks=0;
+    observationImage=undefined;
+    setView(defaultView);setShot(defaultShot);
+    world.resetCamera();
+    draw();
+    return;
+  }
+  if(request.op==='image')return observationImage??world.photo(shot);
   const result=deliver(request);
-  if(bench && !manual && request.op==='step'){draw();dashboard();}
+  if(request.op==='observe'&&world&&request.optical!==false){
+    observationImage=world.photo(shot);
+    result.camera.workFaceCornersPx=world.workFaceCorners();
+  }
+  if(request.op==='step')observationImage=undefined;
+  if(bench && !manual && request.op==='step')draw();
   return result;
 }
 
-function changeScene(){
-  for(const key of ['weather','sea','lamp','tideM'])query.set(key,el(key).value);
-  location.search=query.toString();
+function updateCamera(dt){
+  const side=Number(keys.has('KeyD'))-Number(keys.has('KeyA'));
+  const back=Number(keys.has('KeyS'))-Number(keys.has('KeyW'));
+  const rise=Number(keys.has('Space'))-Number(keys.has('ControlLeft')||keys.has('ControlRight'));
+  const travelRemaining=live&&Math.abs(pendingTravel)>=.05?Math.exp(-dt/.09):0;
+  travel+=pendingTravel*(1-travelRemaining);
+  pendingTravel*=travelRemaining;
+  const pending=Math.max(Math.abs(turnX),Math.abs(turnY),Math.abs(panX),Math.abs(panY),Math.abs(travel));
+  if(!pending&&!side&&!back&&!rise)return false;
+  if(shot!=='free'){shot='free';followCamera.ariaPressed='false';}
+  const remaining=live&&pending>=.05?Math.exp(-dt/.045):0,part=1-remaining;
+  const pan=part/canvas.clientHeight,step=1.6*dt/Math.max(1,Math.hypot(side,back,rise));
+  world.navigate(turnX*part,turnY*part,side*step-panX*pan,panY*pan,back*step+travel*.002*part,rise*step);
+  turnX*=remaining;turnY*=remaining;panX*=remaining;panY*=remaining;travel*=remaining;
+  return true;
 }
-for(const field of ['weather','sea','lamp','tideM']){el(field).value=options[field];el(field).onchange=changeScene;}
 
-function moveCamera(dx,dy,zoom,pan){
+function moveCamera(dx,dy,wheel,pan){
   if(!world)return;
-  setShot('orbit');
-  world.orbit(dx,dy,zoom,pan);
-  if(!live)draw();
+  if(pan){panX+=dx;panY+=dy;}
+  else{turnX+=dx;turnY+=dy;}
+  pendingTravel+=wheel;
+  if(!live){updateCamera(0);draw();}
 }
+canvas.onkeydown=e=>{
+  if(!['KeyW','KeyA','KeyS','KeyD','Space','ControlLeft','ControlRight'].includes(e.code)||e.metaKey||e.altKey)return;
+  e.preventDefault();
+  keys.add(e.code);
+  if(!live){updateCamera(.1);draw();}
+};
+canvas.onkeyup=e=>keys.delete(e.code);
+canvas.onblur=()=>keys.clear();
+window.addEventListener('blur',()=>keys.clear());
 const pointers=new Map();
 canvas.onpointerdown=e=>{
+  canvas.focus({preventScroll:true});
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,pan:e.button!==0});
 };
@@ -115,7 +158,7 @@ canvas.onpointermove=e=>{
   const point=pointers.get(e.pointerId);
   if(!point)return;
   const dx=e.clientX-point.x, dy=e.clientY-point.y;
-  const other=[...pointers.values()].find(p=>p!==point);
+  const other=pointers.size>1&&[...pointers.values()].find(p=>p!==point);
   if(other){
     const before=Math.max(1,Math.hypot(point.x-other.x,point.y-other.y));
     const after=Math.max(1,Math.hypot(e.clientX-other.x,e.clientY-other.y));
@@ -125,18 +168,34 @@ canvas.onpointermove=e=>{
 };
 canvas.onlostpointercapture=e=>pointers.delete(e.pointerId);
 canvas.oncontextmenu=e=>e.preventDefault();
-canvas.addEventListener('wheel',e=>{e.preventDefault();moveCamera(0,0,e.deltaY,false);},{passive:false});
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault();
+  const unit=e.deltaMode===1?16:e.deltaMode===2?canvas.clientHeight:1;
+  moveCamera(0,0,e.deltaY*unit*.25,false);
+},{passive:false});
+
+function setProgress(percent){
+  progress.setAttribute('aria-valuenow',percent);
+  progress.style.setProperty('--remaining',1-percent/100);
+}
 
 async function init(){
-  setView(view);resize();
-  world=await createOffshoreWorld({canvas,bowCanvas:bow,plant,quality:options.quality,weather:options.weather});
+  setView(view);setShot(shot);resize();
+  const viewport=canvas.parentElement;
+  const {createOffshoreWorld}=await import('./offshore-world.js');
+  let assetsReady=0;
+  setProgress(16);
+  const loading=createOffshoreWorld({canvas,bowCanvas:bow,plant,onAssetGroupReady:()=>setProgress(16+18*++assetsReady),quality:query.get('quality')??'optimized'});
   if(query.has('timeS'))advance(Number(query.get('timeS')));
-  if(!bench)new ResizeObserver(resize).observe(canvas.parentElement);
+  world=await loading;
+  setProgress(72);
+  await world.prepare();
+  setProgress(90);
   draw();
   await world.submitted();
-  dashboard();
-  if(phase)phase.textContent=live?'风场运行中':'风场就绪';
+  if(!bench)new ResizeObserver(resize).observe(viewport);
   if(live)startClock();
+  progress.parentElement.remove();
 }
-window.offshore={draw,advance,setShot,setView,stats:info,dispatch,get renderer(){return world.renderer;}};
-window.offshore.ready=window.offshoreReady=init().catch(error=>{if(phase)phase.textContent='风场加载失败 · '+error.message;throw error;});
+window.offshore={draw,advance,setShot,setView,stats:info,dispatch,workFaceErrors:alignment=>world.workFaceErrors(alignment),get renderer(){return world.renderer;}};
+window.offshore.ready=window.offshoreReady=init();
