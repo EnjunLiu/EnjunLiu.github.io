@@ -2,6 +2,7 @@ import * as T from './vendor/three/build/three.module.min.js';
 import {GLTFLoader} from './vendor/three/addons/loaders/GLTFLoader.js';
 import {KTX2Loader} from './vendor/three/addons/loaders/KTX2Loader.js';
 import {readSeekableZstd} from './seekable-zstd.js';
+import {loadSurfaceTextures} from './offshore-textures.js';
 
 const base='./assets/offshore/';
 const shaftFinish=new T.MeshStandardMaterial({color:0x909592,roughness:.53,metalness:.42});
@@ -34,14 +35,15 @@ function turbine(gltf){
 export async function loadOffshoreAssets(renderer,plant){
   const ktx=new KTX2Loader().setTranscoderPath('./vendor/three/addons/libs/basis/').detectSupport(renderer);
   const gltf=new GLTFLoader().setKTX2Loader(ktx);
-  const [asv,near,far,color,normal,roughness,finish,finishRough,barnacles,windMoments,landingOcclusion,vesselFinish,encrustation,grateZinc,platformTopcoat,doorOcclusion,doorRadiance,bladeResponse]=await Promise.all([
+  const [asv,near,far,textures,doorRadiance,bladeResponse]=await Promise.all([
     readSeekableZstd(base+'asv-assembly.glb.zst').then(data=>gltf.parseAsync(data,base)),
     gltf.loadAsync(base+'iea15-near.glb'),gltf.loadAsync(base+'iea15-far.glb'),
-    ...['Diffuse','nor_gl','Rough','tp-paint','tp-roughness','barnacles','wind-slope-moments','landing-occlusion','vessel-finish','pile-encrustation','galvanized-zinc','platform-topcoat','door-contact'].map(name=>ktx.loadAsync(base+name+'.ktx2')),
+    loadSurfaceTextures(ktx),
     fetch(base+'daylight-door.rgb9e5.zlib').then(r=>new Response(r.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()),
     fetch(base+'blade-response.i16').then(r=>r.arrayBuffer()),
   ]);
   ktx.dispose();
+  const [color,normal,roughness,finish,finishRough,barnacles,windMoments,landingOcclusion,vesselFinish,encrustation,grateZinc,platformTopcoat,doorOcclusion]=textures;
   const doorLight=new T.DataTexture(new Uint32Array(doorRadiance),336,256,T.RGBFormat,T.UnsignedInt5999Type);
   doorLight.mapping=T.CubeUVReflectionMapping;doorLight.colorSpace=T.LinearSRGBColorSpace;
   doorLight.minFilter=doorLight.magFilter=T.LinearFilter;doorLight.needsUpdate=true;

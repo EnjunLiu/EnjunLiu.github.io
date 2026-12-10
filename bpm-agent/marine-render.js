@@ -1,5 +1,6 @@
 import * as T from './vendor/three/build/three.module.min.js';
 import {readSeekableZstd} from './seekable-zstd.js';
+import {readTexturePack} from './offshore-textures.js';
 import {openSpectrum,waveProfiles,profileGLSL} from './open-sea-profiles.js';
 
 // Measured from the original HDR, using the same orientation as the visible sky.
@@ -1744,11 +1745,23 @@ function openSeaField(options,data){
     }};
 }
 
-export function loadMarineAssets(){
-  return Promise.all([loadSky(),
-    new T.TextureLoader().loadAsync('./assets/offshore/wind-sea.png'),
+async function loadMarineMaps(){
+  const pack=document.querySelector('link[data-marine]'),loader=new T.TextureLoader();
+  if(!pack)return Promise.all([loader.loadAsync('./assets/offshore/wind-sea.png'),
     fetch('./assets/offshore/hull-underlight.rgba8.zlib').then(r=>new Response(r.body.pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()),
     fetch('./assets/offshore/open-water-spectrum.u16').then(r=>r.arrayBuffer())]);
+  const [wind,hull,spectrum]=await readTexturePack(pack);
+  const url=URL.createObjectURL(new Blob([wind],{type:'image/png'}));
+  try{
+    const [map,volume]=await Promise.all([loader.loadAsync(url),
+      new Response(new Blob([hull]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()]);
+    return [map,volume,spectrum];
+  }finally{URL.revokeObjectURL(url);}
+}
+
+export async function loadMarineAssets(){
+  const [sky,maps]=await Promise.all([loadSky(),loadMarineMaps()]);
+  return [sky,...maps];
 }
 
 export function createMarineEnvironment(scene,renderer,piles,options,assets){

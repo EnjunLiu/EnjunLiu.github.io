@@ -16137,6 +16137,56 @@ var init_seekable_zstd = __esmMin((() => {
 	init_zstddec_module();
 	decoder = new Q();
 }));
+// .bpm-source/simulator/offshore-textures.js
+async function readTexturePack(link) {
+	async function read(cache) {
+		const response = await fetch(link.href, { cache });
+		if (!response.ok) throw new Error(link.href + " HTTP " + response.status);
+		return response.arrayBuffer();
+	}
+	const bytes = await read("default").catch((error) => {
+		if (!(error instanceof TypeError)) throw error;
+		return read("reload");
+	});
+	let offset = 0;
+	return link.dataset.textureSizes.split(" ").map((size) => {
+		const end = offset + Number(size), buffer = bytes.slice(offset, end);
+		offset = end;
+		return buffer;
+	});
+}
+async function loadSurfaceTextures(ktx) {
+	const packs = Array.from(document.querySelectorAll("link[data-texture-sizes]:not([data-marine])"));
+	if (packs.length) return (await Promise.all(packs.map(async (link) => {
+		const buffers = await readTexturePack(link);
+		return Promise.all(buffers.map((buffer) => new Promise((resolve, reject) => ktx.parse(buffer, resolve, reject))));
+	}))).flat();
+	return Promise.all(surfaceTextureGroups.flat().map((name) => ktx.loadAsync("./assets/offshore/" + name + ".ktx2")));
+}
+var surfaceTextureGroups;
+var init_offshore_textures = __esmMin((() => {
+	surfaceTextureGroups = [
+		[
+			"Diffuse",
+			"nor_gl",
+			"Rough"
+		],
+		[
+			"tp-paint",
+			"tp-roughness",
+			"barnacles",
+			"wind-slope-moments",
+			"landing-occlusion"
+		],
+		[
+			"vessel-finish",
+			"pile-encrustation",
+			"galvanized-zinc",
+			"platform-topcoat",
+			"door-contact"
+		]
+	];
+}));
 // .bpm-source/simulator/open-sea-profiles.js
 function packetHash(x, y, group, seed) {
 	let h = Math.imul(x, 2654435769) ^ Math.imul(y, 2246822507) ^ Math.imul(group + 1, 668265261) ^ seed;
@@ -17622,13 +17672,29 @@ function openSeaField(options, data) {
 		}
 	};
 }
-function loadMarineAssets() {
-	return Promise.all([
-		loadSky(),
-		new Tc().loadAsync("./assets/offshore/wind-sea.png"),
+async function loadMarineMaps() {
+	const pack = document.querySelector("link[data-marine]"), loader = new Tc();
+	if (!pack) return Promise.all([
+		loader.loadAsync("./assets/offshore/wind-sea.png"),
 		fetch("./assets/offshore/hull-underlight.rgba8.zlib").then((r) => new Response(r.body.pipeThrough(new DecompressionStream("deflate"))).arrayBuffer()),
 		fetch("./assets/offshore/open-water-spectrum.u16").then((r) => r.arrayBuffer())
 	]);
+	const [wind, hull, spectrum] = await readTexturePack(pack);
+	const url = URL.createObjectURL(new Blob([wind], { type: "image/png" }));
+	try {
+		const [map, volume] = await Promise.all([loader.loadAsync(url), new Response(new Blob([hull]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer()]);
+		return [
+			map,
+			volume,
+			spectrum
+		];
+	} finally {
+		URL.revokeObjectURL(url);
+	}
+}
+async function loadMarineAssets() {
+	const [sky, maps] = await Promise.all([loadSky(), loadMarineMaps()]);
+	return [sky, ...maps];
 }
 function createMarineEnvironment(scene, renderer, piles, options, assets) {
 	const [{ sky, indirectSky, environment, lighting }, windMap, hullVolume, spectralData] = assets;
@@ -18566,6 +18632,7 @@ var sunDirection, sunRight, sunUp, airColor, waterColor, shadowSize, vesselShado
 var init_marine_render = __esmMin((() => {
 	init_three_module_min();
 	init_seekable_zstd();
+	init_offshore_textures();
 	init_open_sea_profiles();
 	sunDirection = new Ks();
 	sunRight = new Ks();
@@ -22607,29 +22674,16 @@ function turbine(gltf) {
 async function loadOffshoreAssets(renderer, plant) {
 	const ktx = new KTX2Loader().setTranscoderPath("./vendor/three/addons/libs/basis/").detectSupport(renderer);
 	const gltf = new GLTFLoader().setKTX2Loader(ktx);
-	const [asv, near, far, color, normal, roughness, finish, finishRough, barnacles, windMoments, landingOcclusion, vesselFinish, encrustation, grateZinc, platformTopcoat, doorOcclusion, doorRadiance, bladeResponse] = await Promise.all([
+	const [asv, near, far, textures, doorRadiance, bladeResponse] = await Promise.all([
 		readSeekableZstd(base + "asv-assembly.glb.zst").then((data) => gltf.parseAsync(data, base)),
 		gltf.loadAsync(base + "iea15-near.glb"),
 		gltf.loadAsync(base + "iea15-far.glb"),
-		...[
-			"Diffuse",
-			"nor_gl",
-			"Rough",
-			"tp-paint",
-			"tp-roughness",
-			"barnacles",
-			"wind-slope-moments",
-			"landing-occlusion",
-			"vessel-finish",
-			"pile-encrustation",
-			"galvanized-zinc",
-			"platform-topcoat",
-			"door-contact"
-		].map((name) => ktx.loadAsync(base + name + ".ktx2")),
+		loadSurfaceTextures(ktx),
 		fetch(base + "daylight-door.rgb9e5.zlib").then((r) => new Response(r.body.pipeThrough(new DecompressionStream("deflate"))).arrayBuffer()),
 		fetch(base + "blade-response.i16").then((r) => r.arrayBuffer())
 	]);
 	ktx.dispose();
+	const [color, normal, roughness, finish, finishRough, barnacles, windMoments, landingOcclusion, vesselFinish, encrustation, grateZinc, platformTopcoat, doorOcclusion] = textures;
 	const doorLight = new Ua(new Uint32Array(doorRadiance), 336, 256, jt, Vt);
 	doorLight.mapping = 306;
 	doorLight.colorSpace = Ge;
@@ -22794,6 +22848,7 @@ var init_offshore_assets = __esmMin((() => {
 	init_GLTFLoader();
 	init_KTX2Loader();
 	init_seekable_zstd();
+	init_offshore_textures();
 	base = "./assets/offshore/";
 	shaftFinish = new Vl({
 		color: 9475474,
