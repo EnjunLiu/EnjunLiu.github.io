@@ -1,4 +1,5 @@
 import * as T from './vendor/three/build/three.module.min.js';
+import {readSeekableZstd} from './seekable-zstd.js';
 import {openSpectrum,waveProfiles,profileGLSL} from './open-sea-profiles.js';
 
 // Measured from the original HDR, using the same orientation as the visible sky.
@@ -39,23 +40,16 @@ const skyAzimuth=2.92;
 
 async function loadSky() {
   const prefix='./assets/offshore/daylight-';
-  const lighting=await fetch(prefix+'lighting.json').then(r=>r.json());
-  const {width,height}=lighting,indirectHeight=384;
-  async function readTexture(name,pixelCount,stride){
-    const r=await fetch(prefix+name);
-    if(!r.ok)throw new Error('无法读取实拍天空贴图。');
-    const pixels=new Uint16Array(pixelCount*stride),bytes=new Uint8Array(pixels.buffer);
-    let offset=0;
-    for await(const chunk of r.body.pipeThrough(new DecompressionStream('deflate'))){
-      bytes.set(chunk,offset);offset+=chunk.length;
-    }
+  async function readTexture(name,stride){
+    const pixels=new Uint16Array(await readSeekableZstd(prefix+name));
     for(let i=stride;i<pixels.length;i++)pixels[i]+=pixels[i-stride];
     return pixels;
   }
-  const [panorama,indirect,reflection]=await Promise.all([
-    readTexture('sky.rgba16.zlib',width*height/2,4),readTexture('indirect.rgba16.zlib',2*indirectHeight**2,4),
-    readTexture('environment.rgb9e5-d16.zlib',1536*2048,2)
+  const [lighting,panorama,indirect,reflection]=await Promise.all([
+    fetch(prefix+'lighting.json').then(r=>r.json()),readTexture('sky.rgba16.zst',4),
+    readTexture('indirect.rgba16.zst',4),readTexture('environment.rgb9e5-d16.zst',2)
   ]);
+  const {width,height}=lighting,indirectHeight=384;
   const sky=new T.DataTexture(panorama,width,height/2,T.RGBAFormat,T.HalfFloatType);
   const indirectSky=new T.DataTexture(indirect,2*indirectHeight,indirectHeight,T.RGBAFormat,T.HalfFloatType);
   const environment=new T.DataTexture(new Uint32Array(reflection.buffer),1536,2048,T.RGBFormat,T.UnsignedInt5999Type);
